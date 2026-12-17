@@ -1,0 +1,15 @@
+# Rust build artifacts
+/host-agent/target/
+**/*.rs.bk
+
+# Node & Frontend build artifacts
+/web-client/node_modules/
+/web-client/dist/
+/host-agent/dist/
+
+# Secrets, Certificates & Local Profiles
+.env
+.trusted_devices
+*.pem
+*.key
+.chrome-remote-profile/

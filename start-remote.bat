@@ -1,34 +1,39 @@
 @echo off
 setlocal
-
-if /I not "%~1"=="--no-admin" (
-  net session >nul 2>&1
-  if %errorlevel% neq 0 (
-    echo [REMOTE.LAPTOP] Requesting Administrator privilege for Task Manager / elevated apps...
-    powershell -NoProfile -Command "Start-Process -FilePath '%~f0' -Verb RunAs"
-    exit /b
-  )
+if /I "%~1"=="--no-admin" goto :run_server
+net session >nul 2>&1
+if errorlevel 1 (
+  echo [REMOTE.LAPTOP] Meminta izin Administrator untuk Firewall LAN ^& Task Manager...
+  powershell -NoProfile -Command "Start-Process -FilePath '%~f0' -Verb RunAs"
+  exit /b
 )
 
+:run_server
+title REMOTE.LAPTOP // HOST SERVER (PURE LOCAL LAN + OPTIONAL INTERNET)
 cd /d "%~dp0"
-
-if not exist "node_modules" (
-  echo [REMOTE.LAPTOP] Installing dependencies...
-  call npm install
+if not exist "host-agent\target\release\remote-laptop.exe" (
+  echo [ERROR] host-agent\target\release\remote-laptop.exe tidak ditemukan!
+  pause
+  exit /b 1
 )
 
-if not exist "dist\index.html" (
-  echo [REMOTE.LAPTOP] Building application...
-  call npm run build
-) else if not exist "server\native\WinBridge.exe" (
-  echo [REMOTE.LAPTOP] Compiling native Windows bridge...
-  call npm run build:bridge
+echo [REMOTE.LAPTOP] Membersihkan rule Public Block ^("remote-laptop"^) ^& membuka Firewall LAN...
+netsh advfirewall firewall delete rule name="remote-laptop" >nul 2>&1
+netsh advfirewall firewall delete rule name="RemoteLaptop-8080" >nul 2>&1
+netsh advfirewall firewall delete rule name="RemoteLaptop-App" >nul 2>&1
+netsh advfirewall firewall add rule name="RemoteLaptop-8080" dir=in action=allow protocol=TCP localport=8080 profile=any >nul 2>&1
+netsh advfirewall firewall add rule name="RemoteLaptop-App" dir=in action=allow program="%~dp0host-agent\target\release\remote-laptop.exe" profile=any >nul 2>&1
+if errorlevel 1 (
+  echo [FIREWALL WARN] Gagal mengatur Firewall - pastikan dijalankan sebagai Administrator.
+) else (
+  echo [FIREWALL OK] Port 8080 ^& remote-laptop.exe diizinkan di profil Private + Public.
 )
 
-echo [REMOTE.LAPTOP] Stopping any previous server on port 3847...
-powershell -NoProfile -Command "$conns = Get-NetTCPConnection -LocalPort 3847 -State Listen -ErrorAction SilentlyContinue; foreach ($c in $conns) { Stop-Process -Id $c.OwningProcess -Force -ErrorAction SilentlyContinue }; Get-Process WinBridge -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue"
-
-echo [REMOTE.LAPTOP] Launching Chrome Host Console and Node server...
-start "" cmd /c "timeout /t 2 /nobreak >nul && start chrome.exe http://localhost:3847/?mode=host"
-node server/index.js
+taskkill /F /IM remote-laptop.exe >nul 2>&1
+echo.
+echo Memulai REMOTE.LAPTOP (Administrator: Pure Local IP 0.0.0.0:8080 ^& Anti-Sleep 24/7)...
+echo PENTING: JANGAN TUTUP JENDELA INI selama sedang me-remote laptop!
+echo Site Server ^& QR Barcode akan terbuka otomatis di browser PC.
+"host-agent\target\release\remote-laptop.exe" --mode=both
+pause
 endlocal
