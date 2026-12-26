@@ -1,3 +1,4 @@
+import { computeTextDiff } from './inputMath';
 import { ACTION, encodeTextUtf8, encodeVkKey } from './protocol';
 
 const SENTINEL = '\u200B';
@@ -42,13 +43,6 @@ const STICKY_CHAR_VK: Record<string, number> = {
   '/': 0xbf,
 };
 
-function commonPrefixLen(a: string, b: string): number {
-  const max = Math.min(a.length, b.length);
-  let i = 0;
-  while (i < max && a[i] === b[i]) i++;
-  return i;
-}
-
 export class KeyboardController {
   private dock: HTMLElement;
   private input: HTMLInputElement;
@@ -57,6 +51,7 @@ export class KeyboardController {
   private sendBinary: (buf: ArrayBuffer) => void;
   private prevValue = SENTINEL;
   private composing = false;
+  private skipNextCompositionEnd = false;
   private open = false;
   private onToggleState?: (open: boolean) => void;
   private viewportSync: (() => void) | null = null;
@@ -205,22 +200,12 @@ export class KeyboardController {
   }
 
   private processDiff(nextVal: string): void {
-    const cleanPrev = this.prevValue.startsWith(SENTINEL)
-      ? this.prevValue.slice(SENTINEL.length)
-      : this.prevValue;
-    const cleanNext = nextVal.startsWith(SENTINEL)
-      ? nextVal.slice(SENTINEL.length)
-      : nextVal;
-
-    if (nextVal.length === 0 && cleanPrev.length === 0) {
+    const { deleted, added, sendBackOnEmpty } = computeTextDiff(this.prevValue, nextVal, SENTINEL);
+    if (sendBackOnEmpty) {
       this.sendVkWithModifiers(VK.BACK);
       this.resetBuffer();
       return;
     }
-
-    const prefixLen = commonPrefixLen(cleanPrev, cleanNext);
-    const deleted = cleanPrev.length - prefixLen;
-    const added = cleanNext.slice(prefixLen);
 
     if (this.stickyMods.size > 0 && added.length > 0) {
       for (const ch of added) {
@@ -272,6 +257,11 @@ export class KeyboardController {
     });
     this.input.addEventListener('compositionend', () => {
       this.composing = false;
+      if (this.skipNextCompositionEnd) {
+        this.skipNextCompositionEnd = false;
+        this.resetBuffer();
+        return;
+      }
       this.processDiff(this.input.value);
     });
     this.input.addEventListener('input', () => {
@@ -288,12 +278,20 @@ export class KeyboardController {
         (this.input.selectionStart ?? 0) <= 1
       ) {
         e.preventDefault();
+        if (this.composing) {
+          this.composing = false;
+          this.skipNextCompositionEnd = true;
+        }
         this.sendVkWithModifiers(VK.BACK);
         this.resetBuffer();
         return;
       }
       if (e.key === 'Enter') {
         e.preventDefault();
+        if (this.composing) {
+          this.composing = false;
+          this.skipNextCompositionEnd = true;
+        }
         this.sendVkWithModifiers(VK.RETURN);
         this.resetBuffer();
         return;

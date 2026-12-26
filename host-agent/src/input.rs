@@ -1,9 +1,15 @@
 use std::mem::size_of;
-use windows::Win32::Foundation::POINT;
+use std::time::Duration;
+use windows::Win32::Foundation::{GlobalFree, HANDLE, HGLOBAL, POINT};
+use windows::Win32::System::DataExchange::{
+    CloseClipboard, EmptyClipboard, GetClipboardData, OpenClipboard, SetClipboardData,
+};
+use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
 use windows::Win32::System::Power::{
     SetThreadExecutionState, ES_AWAYMODE_REQUIRED, ES_CONTINUOUS, ES_DISPLAY_REQUIRED,
     ES_SYSTEM_REQUIRED,
 };
+use windows::Win32::System::Shutdown::LockWorkStation;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYBD_EVENT_FLAGS,
     KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, MOUSEINPUT, MOUSE_EVENT_FLAGS,
@@ -11,7 +17,20 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP,
     MOUSEEVENTF_WHEEL, VIRTUAL_KEY,
 };
-use windows::Win32::UI::WindowsAndMessaging::{GetCursorPos, SetProcessDPIAware};
+use windows::Win32::UI::WindowsAndMessaging::{
+    GetCursorPos, GetSystemMetrics, SetCursorPos, SetProcessDPIAware, SM_CXSCREEN, SM_CYSCREEN,
+};
+
+const CF_UNICODETEXT: u32 = 13;
+const MAX_CLIPBOARD_UTF16_UNITS: usize = 65_536;
+
+pub fn get_desktop_size() -> (u16, u16) {
+    unsafe {
+        let w = GetSystemMetrics(SM_CXSCREEN).max(1) as u16;
+        let h = GetSystemMetrics(SM_CYSCREEN).max(1) as u16;
+        (w, h)
+    }
+}
 
 pub fn enable_dpi_awareness() {
     unsafe {
@@ -64,6 +83,112 @@ pub fn move_mouse_rel(dx: i16, dy: i16) {
     let inputs = [mouse_input(dx as i32, dy as i32, 0, MOUSEEVENTF_MOVE)];
     unsafe {
         SendInput(&inputs, size_of::<INPUT>() as i32);
+    }
+}
+
+pub fn move_mouse_abs(x: u16, y: u16) {
+    let (w, h) = get_desktop_size();
+    let cx = (x as i32).min(w.saturating_sub(1) as i32);
+    let cy = (y as i32).min(h.saturating_sub(1) as i32);
+    unsafe {
+        let _ = SetCursorPos(cx, cy);
+        let inputs = [mouse_input(0, 0, 0, MOUSEEVENTF_MOVE)];
+        SendInput(&inputs, size_of::<INPUT>() as i32);
+    }
+}
+
+pub fn trigger_ctrl_v() {
+    let inputs = [
+        key_input(0x11, 0, KEYBD_EVENT_FLAGS(0)),
+        key_input(0x56, 0, KEYBD_EVENT_FLAGS(0)),
+        key_input(0x56, 0, KEYEVENTF_KEYUP),
+        key_input(0x11, 0, KEYEVENTF_KEYUP),
+    ];
+    unsafe {
+        SendInput(&inputs, size_of::<INPUT>() as i32);
+    }
+}
+
+pub fn lock_workstation() -> bool {
+    unsafe { LockWorkStation().is_ok() }
+}
+
+fn open_clipboard_with_retry() -> Result<(), String> {
+    let mut last_err = String::new();
+    for attempt in 0..5 {
+        match unsafe { OpenClipboard(None) } {
+            Ok(()) => return Ok(()),
+            Err(e) => {
+                last_err = e.to_string();
+                if attempt < 4 {
+                    std::thread::sleep(Duration::from_millis(15));
+                }
+            }
+        }
+    }
+    Err(format!("Clipboard sedang sibuk: {last_err}"))
+}
+
+pub fn get_clipboard_text() -> Result<String, String> {
+    open_clipboard_with_retry()?;
+    let result = unsafe {
+        let Ok(handle) = GetClipboardData(CF_UNICODETEXT) else {
+            return {
+                let _ = CloseClipboard();
+                Ok(String::new())
+            };
+        };
+        let hglobal = HGLOBAL(handle.0);
+        let ptr = GlobalLock(hglobal) as *const u16;
+        if ptr.is_null() {
+            let _ = CloseClipboard();
+            return Ok(String::new());
+        }
+        let mut len = 0usize;
+        while len < MAX_CLIPBOARD_UTF16_UNITS && *ptr.add(len) != 0 {
+            len += 1;
+        }
+        let slice = std::slice::from_raw_parts(ptr, len);
+        let text = String::from_utf16_lossy(slice);
+        let _ = GlobalUnlock(hglobal);
+        let _ = CloseClipboard();
+        Ok(text)
+    };
+    result
+}
+
+pub fn set_clipboard_text(text: &str) -> Result<(), String> {
+    let mut wide: Vec<u16> = text.encode_utf16().collect();
+    if wide.len() > MAX_CLIPBOARD_UTF16_UNITS {
+        wide.truncate(MAX_CLIPBOARD_UTF16_UNITS);
+    }
+    wide.push(0);
+    let byte_len = wide.len() * 2;
+
+    unsafe {
+        let hmem = GlobalAlloc(GMEM_MOVEABLE, byte_len)
+            .map_err(|e| format!("GlobalAlloc gagal: {e}"))?;
+        let ptr = GlobalLock(hmem) as *mut u16;
+        if ptr.is_null() {
+            let _ = GlobalFree(hmem);
+            return Err("GlobalLock gagal".to_owned());
+        }
+        std::ptr::copy_nonoverlapping(wide.as_ptr(), ptr, wide.len());
+        let _ = GlobalUnlock(hmem);
+
+        if let Err(err) = open_clipboard_with_retry() {
+            let _ = GlobalFree(hmem);
+            return Err(err);
+        }
+
+        let _ = EmptyClipboard();
+        if let Err(e) = SetClipboardData(CF_UNICODETEXT, HANDLE(hmem.0)) {
+            let _ = GlobalFree(hmem);
+            let _ = CloseClipboard();
+            return Err(format!("SetClipboardData gagal: {e}"));
+        }
+        let _ = CloseClipboard();
+        Ok(())
     }
 }
 

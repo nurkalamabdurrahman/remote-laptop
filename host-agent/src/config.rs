@@ -1,17 +1,120 @@
 use std::env;
 use std::fs;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 use rand::RngCore;
-use windows::Win32::Foundation::ERROR_BUFFER_OVERFLOW;
+use windows::Win32::Foundation::{ERROR_BUFFER_OVERFLOW, FILETIME};
 use windows::Win32::NetworkManagement::IpHelper::{
     GetAdaptersAddresses, GAA_FLAG_INCLUDE_PREFIX, IP_ADAPTER_ADDRESSES_LH,
 };
-use windows::Win32::Networking::WinSock::{AF_INET, SOCKADDR_IN};
+use windows::Win32::Networking::WinSock::{AF_INET, AF_INET6, AF_UNSPEC, SOCKADDR_IN, SOCKADDR_IN6};
+use windows::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
+use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+use windows::Win32::System::Threading::GetSystemTimes;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct HostSysTelemetry {
+    pub cpu_pct: u8,
+    pub ram_pct: u8,
+    pub batt_pct: u8,
+    pub charging: bool,
+}
+
+pub struct SystemMonitor {
+    prev_idle: u64,
+    prev_kernel: u64,
+    prev_user: u64,
+    initialized: bool,
+}
+
+fn filetime_to_u64(ft: FILETIME) -> u64 {
+    ((ft.dwHighDateTime as u64) << 32) | (ft.dwLowDateTime as u64)
+}
+
+impl SystemMonitor {
+    pub fn new() -> Self {
+        Self {
+            prev_idle: 0,
+            prev_kernel: 0,
+            prev_user: 0,
+            initialized: false,
+        }
+    }
+
+    pub fn sample(&mut self) -> HostSysTelemetry {
+        let mut cpu_pct = 0u8;
+        let mut ram_pct = 0u8;
+        let mut batt_pct = 255u8;
+        let mut charging = false;
+
+        unsafe {
+            let mut idle = FILETIME::default();
+            let mut kernel = FILETIME::default();
+            let mut user = FILETIME::default();
+            if GetSystemTimes(Some(&mut idle), Some(&mut kernel), Some(&mut user)).is_ok() {
+                let i = filetime_to_u64(idle);
+                let k = filetime_to_u64(kernel);
+                let u = filetime_to_u64(user);
+                if self.initialized {
+                    let di = i.saturating_sub(self.prev_idle);
+                    let dk = k.saturating_sub(self.prev_kernel);
+                    let du = u.saturating_sub(self.prev_user);
+                    let total = dk.saturating_add(du);
+                    if total > 0 {
+                        let busy = total.saturating_sub(di);
+                        cpu_pct = ((busy * 100) / total).min(100) as u8;
+                    }
+                } else {
+                    self.initialized = true;
+                }
+                self.prev_idle = i;
+                self.prev_kernel = k;
+                self.prev_user = u;
+            }
+
+            let mut mem = MEMORYSTATUSEX {
+                dwLength: std::mem::size_of::<MEMORYSTATUSEX>() as u32,
+                ..Default::default()
+            };
+            if GlobalMemoryStatusEx(&mut mem).is_ok() {
+                ram_pct = mem.dwMemoryLoad.min(100) as u8;
+            }
+
+            let mut pwr = SYSTEM_POWER_STATUS::default();
+            if GetSystemPowerStatus(&mut pwr).is_ok() {
+                batt_pct = if pwr.BatteryLifePercent <= 100 {
+                    pwr.BatteryLifePercent
+                } else {
+                    255
+                };
+                charging = pwr.ACLineStatus == 1;
+            }
+        }
+
+        HostSysTelemetry {
+            cpu_pct,
+            ram_pct,
+            batt_pct,
+            charging,
+        }
+    }
+}
+
+pub fn remote_files_dir() -> PathBuf {
+    if let Ok(profile) = env::var("USERPROFILE") {
+        let p = PathBuf::from(profile).join("Downloads").join("RemoteLaptop");
+        if fs::create_dir_all(&p).is_ok() {
+            return p;
+        }
+    }
+    let fallback = app_data_dir().join("SharedFiles");
+    let _ = fs::create_dir_all(&fallback);
+    fallback
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BindMode {
@@ -34,12 +137,14 @@ impl BindMode {
 pub struct NetworkSnapshot {
     pub lan_ips: Vec<Ipv4Addr>,
     pub tailscale_ips: Vec<Ipv4Addr>,
+    pub ipv6_ips: Vec<Ipv6Addr>,
 }
 
 #[derive(Clone, Debug)]
 pub struct AppConfig {
     pub mode: BindMode,
     pub open_browser: bool,
+    pub tray_mode: bool,
     pub port: u16,
     pub auth_token: String,
     pub session_pin: String,
@@ -47,9 +152,18 @@ pub struct AppConfig {
     pub default_quality: u8,
     pub tls_cert: Option<String>,
     pub tls_key: Option<String>,
+    pub public_host: Option<String>,
+    pub ice_servers: Vec<String>,
     pub bind_addrs: Vec<SocketAddr>,
     pub lan_ips: Vec<Ipv4Addr>,
     pub tailscale_ips: Vec<Ipv4Addr>,
+    pub ipv6_ips: Vec<Ipv6Addr>,
+}
+
+pub fn is_global_unicast_ipv6(ip: Ipv6Addr) -> bool {
+    let seg = ip.segments();
+    // 2000::/3 global unicast (exclude loopback, link-local fe80::/10, ULA fc00::/7, multicast ff00::/8)
+    (seg[0] & 0xe000) == 0x2000 && !ip.is_loopback() && !ip.is_unspecified()
 }
 
 pub fn generate_pin_6() -> String {
@@ -108,9 +222,19 @@ fn run_netsh(args: &[&str]) -> Result<(), String> {
 }
 
 pub fn configure_firewall(enable: bool, port: u16) -> Result<String, String> {
+    let https_port = if port == 8080 {
+        8443
+    } else {
+        port.saturating_add(1000)
+    };
+    let udp_port = port.saturating_add(1);
+    let udp_rule = format!("RemoteLaptop-UDP-{udp_port}");
     if enable {
         let _ = run_netsh(&["advfirewall", "firewall", "delete", "rule", "name=remote-laptop"]);
         let _ = run_netsh(&["advfirewall", "firewall", "delete", "rule", "name=RemoteLaptop-8080"]);
+        let _ = run_netsh(&["advfirewall", "firewall", "delete", "rule", "name=RemoteLaptop-8443"]);
+        let _ = run_netsh(&["advfirewall", "firewall", "delete", "rule", "name=RemoteLaptop-UDP-8081"]);
+        let _ = run_netsh(&["advfirewall", "firewall", "delete", "rule", &format!("name={udp_rule}")]);
         let _ = run_netsh(&["advfirewall", "firewall", "delete", "rule", "name=RemoteLaptop-App"]);
 
         let port_arg = format!("localport={port}");
@@ -133,6 +257,34 @@ pub fn configure_firewall(enable: bool, port: u16) -> Result<String, String> {
             );
         }
 
+        let https_port_arg = format!("localport={https_port}");
+        let _ = run_netsh(&[
+            "advfirewall",
+            "firewall",
+            "add",
+            "rule",
+            "name=RemoteLaptop-8443",
+            "dir=in",
+            "action=allow",
+            "protocol=TCP",
+            &https_port_arg,
+            "profile=any",
+        ]);
+
+        let udp_port_arg = format!("localport={udp_port}");
+        let _ = run_netsh(&[
+            "advfirewall",
+            "firewall",
+            "add",
+            "rule",
+            &format!("name={udp_rule}"),
+            "dir=in",
+            "action=allow",
+            "protocol=UDP",
+            &udp_port_arg,
+            "profile=any",
+        ]);
+
         if let Ok(exe) = std::env::current_exe() {
             let prog_arg = format!("program={}", exe.display());
             let _ = run_netsh(&[
@@ -148,16 +300,19 @@ pub fn configure_firewall(enable: bool, port: u16) -> Result<String, String> {
             ]);
         }
 
-        Ok(format!("Firewall LAN port {port} diaktifkan"))
+        Ok(format!("Firewall LAN port TCP {port}/{https_port} + UDP {udp_port} diaktifkan"))
     } else {
         let _ = run_netsh(&["advfirewall", "firewall", "delete", "rule", "name=RemoteLaptop-8080"]);
+        let _ = run_netsh(&["advfirewall", "firewall", "delete", "rule", "name=RemoteLaptop-8443"]);
+        let _ = run_netsh(&["advfirewall", "firewall", "delete", "rule", "name=RemoteLaptop-UDP-8081"]);
+        let _ = run_netsh(&["advfirewall", "firewall", "delete", "rule", &format!("name={udp_rule}")]);
         let _ = run_netsh(&["advfirewall", "firewall", "delete", "rule", "name=RemoteLaptop-App"]);
         if check_firewall_rule_exists() {
             return Err(
                 "Gagal menutup Firewall (butuh izin Administrator — jalankan via start-remote.bat)".to_owned(),
             );
         }
-        Ok(format!("Firewall LAN port {port} ditutup"))
+        Ok(format!("Firewall LAN port TCP {port}/{https_port} + UDP {udp_port} ditutup"))
     }
 }
 
@@ -253,9 +408,45 @@ pub fn generate_hex_token_32() -> String {
     out
 }
 
+pub fn app_data_dir() -> PathBuf {
+    if let Ok(exe) = env::current_exe() {
+        if let Some(exe_dir) = exe.parent() {
+            // When run from <repo>/host-agent/target/{debug,release}/remote-laptop.exe,
+            // store .env, .trusted_devices, and certs/ at <repo> so there is one source of truth.
+            let is_target_profile = exe_dir
+                .file_name()
+                .and_then(|n| n.to_str())
+                .map(|n| n.eq_ignore_ascii_case("release") || n.eq_ignore_ascii_case("debug"))
+                .unwrap_or(false);
+            if is_target_profile {
+                if let Some(target_dir) = exe_dir.parent() {
+                    if target_dir
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .map(|n| n.eq_ignore_ascii_case("target"))
+                        .unwrap_or(false)
+                    {
+                        if let Some(host_dir) = target_dir.parent() {
+                            if let Some(repo_dir) = host_dir.parent() {
+                                if host_dir.join("Cargo.toml").exists()
+                                    && repo_dir.join("start-remote.bat").exists()
+                                {
+                                    return repo_dir.to_path_buf();
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            return exe_dir.to_path_buf();
+        }
+    }
+    env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
+}
+
 pub fn save_env_key(key: &str, value: &str) {
-    let env_path = Path::new(".env");
-    let existing = fs::read_to_string(env_path).unwrap_or_default();
+    let env_path = app_data_dir().join(".env");
+    let existing = fs::read_to_string(&env_path).unwrap_or_default();
     let prefix = format!("{key}=");
     let mut next = String::new();
     let mut replaced = false;
@@ -271,7 +462,7 @@ pub fn save_env_key(key: &str, value: &str) {
     if !replaced {
         next.push_str(&format!("{key}={value}\n"));
     }
-    let _ = fs::write(env_path, next);
+    let _ = fs::write(&env_path, next);
 }
 
 pub fn save_env_token(token: &str) {
@@ -323,7 +514,8 @@ fn clean_tsv_field(s: &str) -> String {
 }
 
 pub fn load_trusted_devices() -> Vec<TrustedDevice> {
-    let raw = fs::read_to_string(".trusted_devices").unwrap_or_default();
+    let path = app_data_dir().join(".trusted_devices");
+    let raw = fs::read_to_string(path).unwrap_or_default();
     let mut out = Vec::new();
     for line in raw.lines() {
         let trimmed = line.trim();
@@ -363,8 +555,11 @@ pub fn save_trusted_devices(devices: &[TrustedDevice]) {
         buf.push_str(&clean_tsv_field(&d.ip));
         buf.push('\n');
     }
-    if fs::write(".trusted_devices.tmp", &buf).is_ok() {
-        let _ = fs::rename(".trusted_devices.tmp", ".trusted_devices");
+    let dir = app_data_dir();
+    let tmp_path = dir.join(".trusted_devices.tmp");
+    let dst_path = dir.join(".trusted_devices");
+    if fs::write(&tmp_path, &buf).is_ok() {
+        let _ = fs::rename(&tmp_path, &dst_path);
     }
 }
 
@@ -425,12 +620,13 @@ pub fn score_lan_interface(name_lower: &str, ip: Ipv4Addr) -> i32 {
 pub fn detect_network_ips() -> NetworkSnapshot {
     let mut lan_candidates: Vec<(i32, Ipv4Addr)> = Vec::new();
     let mut tailscale_ips: Vec<Ipv4Addr> = Vec::new();
+    let mut ipv6_ips: Vec<Ipv6Addr> = Vec::new();
     let mut buf_len: u32 = 32 * 1024;
     let mut buf = vec![0u8; buf_len as usize];
 
     unsafe {
         let ret = GetAdaptersAddresses(
-            AF_INET.0 as u32,
+            AF_UNSPEC.0 as u32,
             GAA_FLAG_INCLUDE_PREFIX,
             None,
             Some(buf.as_mut_ptr() as *mut IP_ADAPTER_ADDRESSES_LH),
@@ -439,7 +635,7 @@ pub fn detect_network_ips() -> NetworkSnapshot {
         if ret == ERROR_BUFFER_OVERFLOW.0 {
             buf.resize(buf_len as usize, 0);
             let ret2 = GetAdaptersAddresses(
-                AF_INET.0 as u32,
+                AF_UNSPEC.0 as u32,
                 GAA_FLAG_INCLUDE_PREFIX,
                 None,
                 Some(buf.as_mut_ptr() as *mut IP_ADAPTER_ADDRESSES_LH),
@@ -464,18 +660,29 @@ pub fn detect_network_ips() -> NetworkSnapshot {
                 let mut unicast = (*adapter).FirstUnicastAddress;
                 while !unicast.is_null() {
                     let sa = (*unicast).Address.lpSockaddr;
-                    if !sa.is_null() && (*sa).sa_family == AF_INET {
-                        let sin = &*(sa as *const SOCKADDR_IN);
-                        let raw = u32::from_be(sin.sin_addr.S_un.S_addr);
-                        let ip = Ipv4Addr::from(raw);
-                        if is_tailscale_ipv4(ip) {
-                            if !tailscale_ips.contains(&ip) {
-                                tailscale_ips.push(ip);
+                    if !sa.is_null() {
+                        if (*sa).sa_family == AF_INET {
+                            let sin = &*(sa as *const SOCKADDR_IN);
+                            let raw = u32::from_be(sin.sin_addr.S_un.S_addr);
+                            let ip = Ipv4Addr::from(raw);
+                            if is_tailscale_ipv4(ip) {
+                                if !tailscale_ips.contains(&ip) {
+                                    tailscale_ips.push(ip);
+                                }
+                            } else if !virtual_iface && is_private_lan_ipv4(ip) {
+                                let score = score_lan_interface(&combined, ip);
+                                if score >= 0
+                                    && !lan_candidates.iter().any(|(_, existing)| *existing == ip)
+                                {
+                                    lan_candidates.push((score, ip));
+                                }
                             }
-                        } else if !virtual_iface && is_private_lan_ipv4(ip) {
-                            let score = score_lan_interface(&combined, ip);
-                            if score >= 0 && !lan_candidates.iter().any(|(_, existing)| *existing == ip) {
-                                lan_candidates.push((score, ip));
+                        } else if (*sa).sa_family == AF_INET6 && !virtual_iface {
+                            let sin6 = &*(sa as *const SOCKADDR_IN6);
+                            let bytes = sin6.sin6_addr.u.Byte;
+                            let ip6 = Ipv6Addr::from(bytes);
+                            if is_global_unicast_ipv6(ip6) && !ipv6_ips.contains(&ip6) {
+                                ipv6_ips.push(ip6);
                             }
                         }
                     }
@@ -492,6 +699,7 @@ pub fn detect_network_ips() -> NetworkSnapshot {
     NetworkSnapshot {
         lan_ips,
         tailscale_ips,
+        ipv6_ips,
     }
 }
 
@@ -509,24 +717,26 @@ pub fn build_bind_addrs(mode: BindMode, port: u16, net: &NetworkSnapshot) -> Vec
     addrs
 }
 
-fn parse_cli_flags() -> (BindMode, bool) {
+fn parse_cli_flags() -> (BindMode, bool, bool) {
     let mut mode = BindMode::Both;
-    let mut open_browser = true;
+    let mut open_browser = env::var("NO_OPEN_BROWSER").map(|v| v != "1").unwrap_or(true);
+    let mut tray_mode = false;
     for arg in env::args().skip(1) {
         match arg.as_str() {
             "--mode=local" => mode = BindMode::Local,
             "--mode=internet" => mode = BindMode::Internet,
             "--mode=both" => mode = BindMode::Both,
             "--no-open" => open_browser = false,
+            "--tray" => tray_mode = true,
             _ => {}
         }
     }
-    (mode, open_browser)
+    (mode, open_browser, tray_mode)
 }
 
 pub fn load_config() -> AppConfig {
-    let _ = dotenvy::dotenv();
-    let (mode, open_browser) = parse_cli_flags();
+    let _ = dotenvy::from_path(app_data_dir().join(".env"));
+    let (mode, open_browser, tray_mode) = parse_cli_flags();
 
     let port = env::var("PORT")
         .ok()
@@ -554,6 +764,20 @@ pub fn load_config() -> AppConfig {
         .map(|s| s.trim().to_owned())
         .filter(|s| !s.is_empty() && Path::new(s).exists());
 
+    let public_host = env::var("PUBLIC_HOST")
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
+    let ice_servers = env::var("ICE_SERVERS")
+        .ok()
+        .map(|s| {
+            s.split(',')
+                .map(|x| x.trim().to_owned())
+                .filter(|x| !x.is_empty())
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+
     let auth_token = ensure_env_token();
     let session_pin = ensure_env_pin();
     let net = detect_network_ips();
@@ -562,6 +786,7 @@ pub fn load_config() -> AppConfig {
     AppConfig {
         mode,
         open_browser,
+        tray_mode,
         port,
         auth_token,
         session_pin,
@@ -569,15 +794,28 @@ pub fn load_config() -> AppConfig {
         default_quality,
         tls_cert,
         tls_key,
+        public_host,
+        ice_servers,
         bind_addrs,
         lan_ips: net.lan_ips,
         tailscale_ips: net.tailscale_ips,
+        ipv6_ips: net.ipv6_ips,
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_ipv6_global_classifier() {
+        assert!(is_global_unicast_ipv6("2001:4860:4860::8888".parse().unwrap()));
+        assert!(is_global_unicast_ipv6("2404:8000:1000::1".parse().unwrap()));
+        assert!(!is_global_unicast_ipv6("fe80::1".parse().unwrap()));
+        assert!(!is_global_unicast_ipv6("fd00::1".parse().unwrap()));
+        assert!(!is_global_unicast_ipv6("::1".parse().unwrap()));
+        assert!(!is_global_unicast_ipv6("::".parse().unwrap()));
+    }
 
     #[test]
     fn test_ip_classifiers() {
@@ -614,6 +852,12 @@ mod tests {
     }
 
     #[test]
+    fn test_app_data_dir_non_empty() {
+        let dir = app_data_dir();
+        assert!(dir.exists(), "app_data_dir should exist: {}", dir.display());
+    }
+
+    #[test]
     fn test_extract_login_url() {
         let sample = "To authenticate, visit:\n\n\thttps://login.tailscale.com/a/abc123def\n";
         assert_eq!(
@@ -621,5 +865,16 @@ mod tests {
             Some("https://login.tailscale.com/a/abc123def")
         );
         assert_eq!(extract_login_url("Tailscale is running."), None);
+    }
+
+    #[test]
+    fn test_system_monitor_samples_valid_ranges() {
+        let mut mon = SystemMonitor::new();
+        let s1 = mon.sample();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        let s2 = mon.sample();
+        assert!(s1.cpu_pct <= 100 && s2.cpu_pct <= 100);
+        assert!(s1.ram_pct <= 100 && s2.ram_pct <= 100);
+        assert!(s2.batt_pct <= 100 || s2.batt_pct == 255);
     }
 }

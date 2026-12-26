@@ -10,6 +10,8 @@
 # Secrets, Certificates & Local Profiles
 .env
 .trusted_devices
+certs/
+release-*/
 *.pem
 *.key
 .chrome-remote-profile/

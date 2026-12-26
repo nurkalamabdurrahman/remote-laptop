@@ -1,11 +1,12 @@
 {
   "name": "remote-laptop-web-client",
-  "version": "1.0.0",
+  "version": "1.6.1",
   "private": true,
   "type": "module",
   "scripts": {
     "dev": "vite --host",
-    "build": "tsc --noEmit && vite build"
+    "build": "tsc --noEmit && vite build",
+    "test": "node --test tests/*.test.ts"
   },
   "devDependencies": {
     "typescript": "^5.8.3",

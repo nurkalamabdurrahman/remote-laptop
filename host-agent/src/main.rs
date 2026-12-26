@@ -1,20 +1,23 @@
+mod audio;
 mod auth;
 mod config;
+mod h264;
 mod input;
 mod protocol;
+mod rtc;
 mod screen;
+mod tls;
+mod tray;
 
 use std::collections::{HashMap, HashSet};
-use std::fs;
-use std::io::BufReader;
 use std::net::IpAddr;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
-use axum::body::Body;
+use axum::body::{Body, Bytes};
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
-use axum::extract::{Extension, Query, State};
+use axum::extract::{DefaultBodyLimit, Extension, Query, State};
 use axum::http::{header, HeaderMap, Request, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -24,21 +27,26 @@ use hyper_util::rt::{TokioExecutor, TokioIo};
 use hyper_util::server::conn::auto::Builder as HttpBuilder;
 use rand::RngCore;
 use rust_embed::RustEmbed;
-use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use tokio::net::TcpListener;
-use tokio::sync::{oneshot, watch};
+use tokio::sync::{broadcast, oneshot, watch};
 use tokio_rustls::TlsAcceptor;
 use tower::Service;
 
+use crate::audio::{
+    apply_laptop_mute, list_audio_outputs, restore_laptop_mute_if_needed, set_default_audio_output,
+    spawn_audio_worker, AudioControls, OpusPacket,
+};
 use crate::auth::verify_token;
 use crate::config::{
     build_bind_addrs, check_firewall_rule_exists, check_tailscale_installed, configure_firewall,
     configure_tailscale, detect_network_ips, generate_hex_token_32, generate_pin_6,
-    is_tailscale_ipv4, load_config, load_trusted_devices, save_env_pin, save_env_token,
-    save_trusted_devices, AppConfig, BindMode, NetworkSnapshot, TrustedDevice,
+    is_tailscale_ipv4, load_config, load_trusted_devices, remote_files_dir, save_env_pin,
+    save_env_token, save_trusted_devices, AppConfig, BindMode, NetworkSnapshot, TrustedDevice,
 };
 use crate::protocol::{decode_client_message, encode_cursor_sync, encode_rtt_pong, ClientMessage};
-use crate::screen::{spawn_screen_worker, StreamControls};
+use crate::screen::{spawn_screen_worker, H264Sample, StreamControls};
+
+const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 #[derive(RustEmbed)]
 #[folder = "dist/"]
@@ -90,6 +98,7 @@ struct ActiveSession {
     id: u64,
     client: ConnectedClient,
     cancel_tx: Option<oneshot::Sender<()>>,
+    done_rx: Option<oneshot::Receiver<()>>,
 }
 
 #[derive(Clone)]
@@ -105,6 +114,9 @@ struct Permissions {
 struct AppState {
     config: Arc<AppConfig>,
     scheme: &'static str,
+    https_port: Option<u16>,
+    tailscale_dns: Option<String>,
+    tls_kind: &'static str,
     auth_token: Arc<RwLock<String>>,
     session_pin: Arc<RwLock<String>>,
     approval_policy: Arc<RwLock<ApprovalPolicy>>,
@@ -113,13 +125,24 @@ struct AppState {
     trusted_devices: Arc<RwLock<Vec<TrustedDevice>>>,
     connected_client: Arc<RwLock<Option<ConnectedClient>>>,
     network: Arc<RwLock<NetworkSnapshot>>,
+    pin_fail_tracker: Arc<Mutex<HashMap<IpAddr, (u32, Instant)>>>,
     session_active: Arc<AtomicBool>,
+    input_ws_count: Arc<AtomicUsize>,
     bytes_sent: Arc<AtomicU64>,
     active_session_ctrl: Arc<Mutex<Option<ActiveSession>>>,
     next_session_id: Arc<AtomicU64>,
     controls: StreamControls,
     frame_rx: watch::Receiver<Arc<Vec<u8>>>,
     cursor_rx: watch::Receiver<[u8; 5]>,
+    cursor_shape_rx: watch::Receiver<Arc<Vec<u8>>>,
+    rtc_video_tx: broadcast::Sender<Arc<H264Sample>>,
+    audio_controls: AudioControls,
+    audio_tx: broadcast::Sender<Arc<Vec<u8>>>,
+    rtc_audio_tx: broadcast::Sender<Arc<OpusPacket>>,
+    audio_ws_count: Arc<AtomicUsize>,
+    autostart_enabled: Arc<AtomicBool>,
+    firewall_ready: Arc<AtomicBool>,
+    tailscale_installed: Arc<AtomicBool>,
 }
 
 fn cancel_active_session(state: &AppState) -> bool {
@@ -354,6 +377,104 @@ fn json_string_array<I: ToString>(items: &[I]) -> String {
     out
 }
 
+const PIN_MAX_FAILS: u32 = 8;
+const PIN_FAIL_WINDOW: Duration = Duration::from_secs(60);
+
+fn check_pin_rate_limit(tracker: &Mutex<HashMap<IpAddr, (u32, Instant)>>, ip: IpAddr) -> bool {
+    let Ok(mut guard) = tracker.lock() else {
+        return true;
+    };
+    let now = Instant::now();
+    if let Some((count, first_at)) = guard.get(&ip).copied() {
+        if now.duration_since(first_at) >= PIN_FAIL_WINDOW {
+            guard.remove(&ip);
+            return true;
+        }
+        return count < PIN_MAX_FAILS;
+    }
+    true
+}
+
+fn record_pin_failure(tracker: &Mutex<HashMap<IpAddr, (u32, Instant)>>, ip: IpAddr) {
+    let Ok(mut guard) = tracker.lock() else {
+        return;
+    };
+    let now = Instant::now();
+    if guard.len() > 256 {
+        guard.retain(|_, (_, t)| now.duration_since(*t) < PIN_FAIL_WINDOW);
+    }
+    let entry = guard.entry(ip).or_insert((0, now));
+    if now.duration_since(entry.1) >= PIN_FAIL_WINDOW {
+        *entry = (1, now);
+    } else {
+        entry.0 = entry.0.saturating_add(1);
+    }
+}
+
+fn clear_pin_failure(tracker: &Mutex<HashMap<IpAddr, (u32, Instant)>>, ip: IpAddr) {
+    if let Ok(mut guard) = tracker.lock() {
+        guard.remove(&ip);
+    }
+}
+
+fn ice_servers_to_json(urls: &[String]) -> String {
+    let mut out = String::from("[");
+    let mut first = true;
+    for raw in urls {
+        let entry = raw.trim();
+        if entry.is_empty() {
+            continue;
+        }
+        if !first {
+            out.push(',');
+        }
+        first = false;
+        // Support turn:user:pass@host:port and turns:user:pass@host:port
+        if let Some((scheme, rest)) = entry.split_once(':') {
+            if (scheme.eq_ignore_ascii_case("turn") || scheme.eq_ignore_ascii_case("turns"))
+                && rest.contains('@')
+            {
+                if let Some((cred, host_part)) = rest.rsplit_once('@') {
+                    let (user, pass) = cred.split_once(':').unwrap_or((cred, ""));
+                    let clean_url = format!("{scheme}:{host_part}");
+                    out.push_str(&format!(
+                        "{{\"urls\":\"{}\",\"username\":\"{}\",\"credential\":\"{}\"}}",
+                        json_escape(&clean_url),
+                        json_escape(user),
+                        json_escape(pass)
+                    ));
+                    continue;
+                }
+            }
+        }
+        out.push_str(&format!("{{\"urls\":\"{}\"}}", json_escape(entry)));
+    }
+    out.push(']');
+    out
+}
+
+async fn rtc_config_handler(
+    Extension(PeerIp(peer_ip)): Extension<PeerIp>,
+    headers: HeaderMap,
+    Query(params): Query<HashMap<String, String>>,
+    State(state): State<AppState>,
+) -> Response {
+    if !check_pin_rate_limit(&state.pin_fail_tracker, peer_ip) {
+        return json_response(
+            StatusCode::TOO_MANY_REQUESTS,
+            "{\"error\":\"Too many failed attempts\"}".to_string(),
+        );
+    }
+    let secret = extract_secret(&headers, &params);
+    if verify_secret_or_trusted(&state, &secret).is_none() {
+        record_pin_failure(&state.pin_fail_tracker, peer_ip);
+        return json_response(StatusCode::UNAUTHORIZED, "{\"error\":\"Unauthorized\"}".to_string());
+    }
+    clear_pin_failure(&state.pin_fail_tracker, peer_ip);
+    let ice_json = ice_servers_to_json(&state.config.ice_servers);
+    json_response(StatusCode::OK, format!("{{\"ice_servers\":{ice_json}}}"))
+}
+
 fn json_response(status: StatusCode, body: String) -> Response {
     Response::builder()
         .status(status)
@@ -397,16 +518,44 @@ async fn static_handler(Extension(PeerIp(peer_ip)): Extension<PeerIp>, uri: Uri)
 
 async fn host_info_handler(
     Extension(PeerIp(peer_ip)): Extension<PeerIp>,
+    Query(params): Query<HashMap<String, String>>,
     State(state): State<AppState>,
 ) -> Response {
     if !peer_ip.is_loopback() {
         return (StatusCode::FORBIDDEN, "Host API is localhost-only").into_response();
     }
 
-    let fresh_net = detect_network_ips();
-    if let Ok(mut guard) = state.network.write() {
-        *guard = fresh_net.clone();
-    }
+    let force_refresh = params
+        .get("refresh")
+        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        .unwrap_or(false);
+
+    let (fresh_net, firewall_ready, tailscale_installed) = if force_refresh {
+        let net = detect_network_ips();
+        if let Ok(mut guard) = state.network.write() {
+            *guard = net.clone();
+        }
+        let fw = tokio::task::spawn_blocking(check_firewall_rule_exists)
+            .await
+            .unwrap_or(false);
+        let ts = tokio::task::spawn_blocking(check_tailscale_installed)
+            .await
+            .unwrap_or(false);
+        state.firewall_ready.store(fw, Ordering::Relaxed);
+        state.tailscale_installed.store(ts, Ordering::Relaxed);
+        (net, fw, ts)
+    } else {
+        let net = state
+            .network
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_default();
+        (
+            net,
+            state.firewall_ready.load(Ordering::Relaxed),
+            state.tailscale_installed.load(Ordering::Relaxed),
+        )
+    };
 
     let token = current_token(&state);
     let pin = current_pin(&state);
@@ -415,10 +564,16 @@ async fn host_info_handler(
         .read()
         .map(|g| *g)
         .unwrap_or(ApprovalPolicy::AutoPin);
-    let firewall_ready = check_firewall_rule_exists();
-    let tailscale_installed = check_tailscale_installed();
     let lan_json = json_string_array(&fresh_net.lan_ips);
     let ts_json = json_string_array(&fresh_net.tailscale_ips);
+    let ipv6_json = json_string_array(&fresh_net.ipv6_ips);
+    let public_host_json = state
+        .config
+        .public_host
+        .as_ref()
+        .map(|h| format!("\"{}\"", json_escape(h)))
+        .unwrap_or_else(|| "null".to_string());
+    let ice_servers_json = json_string_array(&state.config.ice_servers);
     let active_session = state.session_active.load(Ordering::SeqCst);
     let bytes_sent = state.bytes_sent.load(Ordering::Relaxed);
     let quality = state.controls.quality.load(Ordering::Relaxed);
@@ -479,10 +634,25 @@ async fn host_info_handler(
     }
     pending_json.push(']');
 
+    let https_port_json = state
+        .https_port
+        .map(|p| p.to_string())
+        .unwrap_or_else(|| "null".to_string());
+    let ts_dns_json = state
+        .tailscale_dns
+        .as_ref()
+        .map(|d| format!("\"{}\"", json_escape(d)))
+        .unwrap_or_else(|| "null".to_string());
+
     let body = format!(
-        "{{\"mode\":\"{}\",\"port\":{},\"scheme\":\"{}\",\"token\":\"{}\",\"pin\":\"{}\",\"policy\":\"{}\",\"permissions\":{{\"screen\":{},\"mouse\":{},\"keyboard\":{},\"eco\":{},\"awake\":{}}},\"trusted_count\":{},\"trusted_devices\":{},\"firewall_ready\":{},\"tailscale_installed\":{},\"lan_ips\":{},\"tailscale_ips\":{},\"active_session\":{},\"connected\":{},\"pending\":{},\"bytes_sent\":{},\"quality\":{},\"max_fps\":{}}}",
+        "{{\"version\":\"{}\",\"autostart_enabled\":{},\"mode\":\"{}\",\"port\":{},\"https_port\":{},\"tailscale_dns\":{},\"tls_kind\":\"{}\",\"scheme\":\"{}\",\"token\":\"{}\",\"pin\":\"{}\",\"policy\":\"{}\",\"permissions\":{{\"screen\":{},\"mouse\":{},\"keyboard\":{},\"eco\":{},\"awake\":{}}},\"trusted_count\":{},\"trusted_devices\":{},\"firewall_ready\":{},\"tailscale_installed\":{},\"lan_ips\":{},\"tailscale_ips\":{},\"ipv6_ips\":{},\"public_host\":{},\"ice_servers\":{},\"active_session\":{},\"connected\":{},\"pending\":{},\"bytes_sent\":{},\"quality\":{},\"max_fps\":{}}}",
+        APP_VERSION,
+        state.autostart_enabled.load(Ordering::Relaxed),
         state.config.mode.as_str(),
         state.config.port,
+        https_port_json,
+        ts_dns_json,
+        state.tls_kind,
         state.scheme,
         token,
         pin,
@@ -498,6 +668,9 @@ async fn host_info_handler(
         tailscale_installed,
         lan_json,
         ts_json,
+        ipv6_json,
+        public_host_json,
+        ice_servers_json,
         active_session,
         connected_json,
         pending_json,
@@ -733,6 +906,7 @@ async fn firewall_handler(
         .await
         .unwrap_or_else(|e| Err(format!("Task error: {e}")));
     let fw_ready = check_firewall_rule_exists();
+    state.firewall_ready.store(fw_ready, Ordering::Relaxed);
 
     match res {
         Ok(msg) => json_response(
@@ -752,6 +926,549 @@ async fn firewall_handler(
             ),
         ),
     }
+}
+
+async fn autostart_handler(
+    Extension(PeerIp(peer_ip)): Extension<PeerIp>,
+    Query(params): Query<HashMap<String, String>>,
+    State(state): State<AppState>,
+) -> Response {
+    if !peer_ip.is_loopback() {
+        return (StatusCode::FORBIDDEN, "Host API is localhost-only").into_response();
+    }
+    let enable = match params
+        .get("action")
+        .map(|s| s.trim().to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("on" | "enable" | "1" | "true") => true,
+        Some("off" | "disable" | "0" | "false") => false,
+        _ => {
+            return json_response(
+                StatusCode::BAD_REQUEST,
+                "{\"ok\":false,\"error\":\"Invalid action (use on or off)\"}".to_string(),
+            );
+        }
+    };
+    let res = tokio::task::spawn_blocking(move || tray::configure_autostart(enable))
+        .await
+        .unwrap_or_else(|e| Err(format!("Task error: {e}")));
+    match res {
+        Ok(msg) => {
+            state.autostart_enabled.store(enable, Ordering::Relaxed);
+            json_response(
+                StatusCode::OK,
+                format!(
+                    "{{\"ok\":true,\"autostart_enabled\":{},\"message\":\"{}\"}}",
+                    enable,
+                    json_escape(&msg)
+                ),
+            )
+        }
+        Err(err) => json_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!(
+                "{{\"ok\":false,\"autostart_enabled\":{},\"error\":\"{}\"}}",
+                state.autostart_enabled.load(Ordering::Relaxed),
+                json_escape(&err)
+            ),
+        ),
+    }
+}
+
+fn sanitize_filename(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed == "." || trimmed == ".." || trimmed.len() > 180 {
+        return None;
+    }
+    if trimmed.contains('/') || trimmed.contains('\\') || trimmed.contains("..") {
+        return None;
+    }
+    let invalid = [':', '*', '?', '"', '<', '>', '|'];
+    if trimmed
+        .chars()
+        .any(|c| c.is_control() || invalid.contains(&c))
+    {
+        return None;
+    }
+    Some(trimmed.to_owned())
+}
+
+const MAX_UPLOAD_BYTES: usize = 100 * 1024 * 1024;
+
+async fn files_list_handler(
+    Extension(PeerIp(peer_ip)): Extension<PeerIp>,
+    headers: HeaderMap,
+    Query(params): Query<HashMap<String, String>>,
+    State(state): State<AppState>,
+) -> Response {
+    if !check_pin_rate_limit(&state.pin_fail_tracker, peer_ip) {
+        return json_response(
+            StatusCode::TOO_MANY_REQUESTS,
+            "{\"ok\":false,\"error\":\"Too many failed attempts\"}".to_string(),
+        );
+    }
+    let secret = extract_secret(&headers, &params);
+    if verify_secret_or_trusted(&state, &secret).is_none() {
+        record_pin_failure(&state.pin_fail_tracker, peer_ip);
+        return json_response(
+            StatusCode::UNAUTHORIZED,
+            "{\"ok\":false,\"error\":\"Unauthorized\"}".to_string(),
+        );
+    }
+    clear_pin_failure(&state.pin_fail_tracker, peer_ip);
+
+    let res = tokio::task::spawn_blocking(|| {
+        let dir = remote_files_dir();
+        let mut items: Vec<(String, u64, u64)> = Vec::new();
+        if let Ok(rd) = std::fs::read_dir(&dir) {
+            for entry in rd.flatten() {
+                let Ok(meta) = entry.metadata() else {
+                    continue;
+                };
+                if !meta.is_file() {
+                    continue;
+                }
+                let name = entry.file_name().to_string_lossy().into_owned();
+                let mod_ms = meta
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map(|d| d.as_millis() as u64)
+                    .unwrap_or(0);
+                items.push((name, meta.len(), mod_ms));
+            }
+        }
+        items.sort_by(|a, b| b.2.cmp(&a.2));
+        items.truncate(60);
+        (dir.to_string_lossy().into_owned(), items)
+    })
+    .await;
+
+    match res {
+        Ok((dir, items)) => {
+            let mut files_json = String::from("[");
+            for (i, (name, size, mod_ms)) in items.iter().enumerate() {
+                if i > 0 {
+                    files_json.push(',');
+                }
+                files_json.push_str(&format!(
+                    "{{\"name\":\"{}\",\"size\":{size},\"modified_ms\":{mod_ms}}}",
+                    json_escape(name)
+                ));
+            }
+            files_json.push(']');
+            json_response(
+                StatusCode::OK,
+                format!(
+                    "{{\"ok\":true,\"dir\":\"{}\",\"files\":{files_json}}}",
+                    json_escape(&dir)
+                ),
+            )
+        }
+        Err(e) => json_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("{{\"ok\":false,\"error\":\"{}\"}}", json_escape(&e.to_string())),
+        ),
+    }
+}
+
+async fn files_upload_handler(
+    Extension(PeerIp(peer_ip)): Extension<PeerIp>,
+    headers: HeaderMap,
+    Query(params): Query<HashMap<String, String>>,
+    State(state): State<AppState>,
+    body: Body,
+) -> Response {
+    use std::io::Write;
+
+    if !check_pin_rate_limit(&state.pin_fail_tracker, peer_ip) {
+        return json_response(
+            StatusCode::TOO_MANY_REQUESTS,
+            "{\"ok\":false,\"error\":\"Too many failed attempts\"}".to_string(),
+        );
+    }
+    let secret = extract_secret(&headers, &params);
+    if verify_secret_or_trusted(&state, &secret).is_none() {
+        record_pin_failure(&state.pin_fail_tracker, peer_ip);
+        return json_response(
+            StatusCode::UNAUTHORIZED,
+            "{\"ok\":false,\"error\":\"Unauthorized\"}".to_string(),
+        );
+    }
+    clear_pin_failure(&state.pin_fail_tracker, peer_ip);
+
+    let raw_name = params
+        .get("name")
+        .map(String::as_str)
+        .or_else(|| headers.get("x-file-name").and_then(|v| v.to_str().ok()))
+        .unwrap_or("");
+    let Some(clean_name) = sanitize_filename(raw_name) else {
+        return json_response(
+            StatusCode::BAD_REQUEST,
+            "{\"ok\":false,\"error\":\"Nama file tidak valid\"}".to_string(),
+        );
+    };
+
+    let part_name = format!(".upload.part.{}", random_req_id());
+    let init_res = tokio::task::spawn_blocking(move || {
+        let dir = remote_files_dir();
+        let part_path = dir.join(&part_name);
+        let file = std::fs::File::create(&part_path).map_err(|e| e.to_string())?;
+        Ok::<(std::path::PathBuf, std::path::PathBuf, std::fs::File), String>((dir, part_path, file))
+    })
+    .await
+    .unwrap_or_else(|e| Err(e.to_string()));
+
+    let (dir, part_path, file) = match init_res {
+        Ok(v) => v,
+        Err(err) => {
+            return json_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("{{\"ok\":false,\"error\":\"{}\"}}", json_escape(&err)),
+            );
+        }
+    };
+
+    let mut file_opt = Some(file);
+    let mut total_bytes: usize = 0;
+    let mut stream = body.into_data_stream();
+
+    while let Some(chunk_res) = stream.next().await {
+        let chunk = match chunk_res {
+            Ok(c) => c,
+            Err(err) => {
+                drop(file_opt.take());
+                let p = part_path.clone();
+                let _ = tokio::task::spawn_blocking(move || {
+                    let _ = std::fs::remove_file(p);
+                })
+                .await;
+                return json_response(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("{{\"ok\":false,\"error\":\"{}\"}}", json_escape(&err.to_string())),
+                );
+            }
+        };
+        total_bytes = total_bytes.saturating_add(chunk.len());
+        if total_bytes > MAX_UPLOAD_BYTES {
+            drop(file_opt.take());
+            let p = part_path.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                let _ = std::fs::remove_file(p);
+            })
+            .await;
+            return json_response(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "{\"ok\":false,\"error\":\"Ukuran file maksimal 100 MB\"}".to_string(),
+            );
+        }
+        let mut f = file_opt.take().unwrap();
+        let write_res = tokio::task::spawn_blocking(move || {
+            let res = f.write_all(&chunk).map_err(|e| e.to_string());
+            (f, res)
+        })
+        .await;
+        match write_res {
+            Ok((f, Ok(()))) => file_opt = Some(f),
+            Ok((f, Err(err))) => {
+                drop(f);
+                let p = part_path.clone();
+                let _ = tokio::task::spawn_blocking(move || {
+                    let _ = std::fs::remove_file(p);
+                })
+                .await;
+                return json_response(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("{{\"ok\":false,\"error\":\"{}\"}}", json_escape(&err)),
+                );
+            }
+            Err(err) => {
+                let p = part_path.clone();
+                let _ = tokio::task::spawn_blocking(move || {
+                    let _ = std::fs::remove_file(p);
+                })
+                .await;
+                return json_response(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("{{\"ok\":false,\"error\":\"{}\"}}", json_escape(&err.to_string())),
+                );
+            }
+        }
+    }
+
+    let finalize_res = tokio::task::spawn_blocking(move || {
+        if let Some(mut f) = file_opt {
+            f.flush().map_err(|e| e.to_string())?;
+        }
+        let mut target = dir.join(&clean_name);
+        let mut final_name = clean_name.clone();
+        if target.exists() {
+            let p = std::path::Path::new(&clean_name);
+            let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or(&clean_name);
+            let ext = p.extension().and_then(|e| e.to_str());
+            for n in 1..1000u32 {
+                let candidate = match ext {
+                    Some(e) if !e.is_empty() => format!("{stem}-{n}.{e}"),
+                    _ => format!("{stem}-{n}"),
+                };
+                let cand_path = dir.join(&candidate);
+                if !cand_path.exists() {
+                    target = cand_path;
+                    final_name = candidate;
+                    break;
+                }
+            }
+        }
+        if let Err(err) = std::fs::rename(&part_path, &target) {
+            let _ = std::fs::remove_file(&part_path);
+            return Err(err.to_string());
+        }
+        Ok::<String, String>(final_name)
+    })
+    .await
+    .unwrap_or_else(|e| Err(e.to_string()));
+
+    match finalize_res {
+        Ok(saved_name) => json_response(
+            StatusCode::OK,
+            format!(
+                "{{\"ok\":true,\"name\":\"{}\",\"size\":{total_bytes}}}",
+                json_escape(&saved_name)
+            ),
+        ),
+        Err(err) => json_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("{{\"ok\":false,\"error\":\"{}\"}}", json_escape(&err)),
+        ),
+    }
+}
+
+async fn files_download_handler(
+    Extension(PeerIp(peer_ip)): Extension<PeerIp>,
+    headers: HeaderMap,
+    Query(params): Query<HashMap<String, String>>,
+    State(state): State<AppState>,
+) -> Response {
+    use std::io::Read;
+
+    if !check_pin_rate_limit(&state.pin_fail_tracker, peer_ip) {
+        return json_response(
+            StatusCode::TOO_MANY_REQUESTS,
+            "{\"ok\":false,\"error\":\"Too many failed attempts\"}".to_string(),
+        );
+    }
+    let secret = extract_secret(&headers, &params);
+    if verify_secret_or_trusted(&state, &secret).is_none() {
+        record_pin_failure(&state.pin_fail_tracker, peer_ip);
+        return json_response(
+            StatusCode::UNAUTHORIZED,
+            "{\"ok\":false,\"error\":\"Unauthorized\"}".to_string(),
+        );
+    }
+    clear_pin_failure(&state.pin_fail_tracker, peer_ip);
+
+    let raw_name = params.get("name").map(String::as_str).unwrap_or("");
+    let Some(clean_name) = sanitize_filename(raw_name) else {
+        return json_response(
+            StatusCode::BAD_REQUEST,
+            "{\"ok\":false,\"error\":\"Nama file tidak valid\"}".to_string(),
+        );
+    };
+
+    let dl_name = clean_name.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        let dir = remote_files_dir();
+        let path = dir.join(&clean_name);
+        let meta = std::fs::metadata(&path).map_err(|_| "File tidak ditemukan".to_owned())?;
+        if !meta.is_file() {
+            return Err("Bukan file".to_owned());
+        }
+        let len = meta.len();
+        if len as usize > MAX_UPLOAD_BYTES {
+            return Err("File melebihi batas 100 MB".to_owned());
+        }
+        let file = std::fs::File::open(&path).map_err(|e| e.to_string())?;
+        Ok::<(std::fs::File, u64), String>((file, len))
+    })
+    .await
+    .unwrap_or_else(|e| Err(e.to_string()));
+
+    match res {
+        Ok((file, file_len)) => {
+            let stream = futures_util::stream::unfold(Some(file), |state| async move {
+                let mut f = state?;
+                let read_res = tokio::task::spawn_blocking(move || {
+                    let mut buf = vec![0u8; 65_536];
+                    match f.read(&mut buf) {
+                        Ok(0) => Ok((f, None)),
+                        Ok(n) => {
+                            buf.truncate(n);
+                            Ok((f, Some(buf)))
+                        }
+                        Err(e) => Err(e),
+                    }
+                })
+                .await;
+                match read_res {
+                    Ok(Ok((f, Some(buf)))) => {
+                        Some((Ok::<Bytes, std::io::Error>(Bytes::from(buf)), Some(f)))
+                    }
+                    Ok(Ok((_, None))) => None,
+                    Ok(Err(e)) => Some((Err(e), None)),
+                    Err(e) => Some((Err(std::io::Error::new(std::io::ErrorKind::Other, e)), None)),
+                }
+            });
+            Response::builder()
+                .status(StatusCode::OK)
+                .header(header::CONTENT_TYPE, "application/octet-stream")
+                .header(header::CONTENT_LENGTH, file_len.to_string())
+                .header(
+                    header::CONTENT_DISPOSITION,
+                    format!("attachment; filename=\"{dl_name}\""),
+                )
+                .body(Body::from_stream(stream))
+                .unwrap()
+        }
+        Err(err) => json_response(
+            StatusCode::NOT_FOUND,
+            format!("{{\"ok\":false,\"error\":\"{}\"}}", json_escape(&err)),
+        ),
+    }
+}
+
+async fn clipboard_get_handler(
+    Extension(PeerIp(peer_ip)): Extension<PeerIp>,
+    headers: HeaderMap,
+    Query(params): Query<HashMap<String, String>>,
+    State(state): State<AppState>,
+) -> Response {
+    if !check_pin_rate_limit(&state.pin_fail_tracker, peer_ip) {
+        return json_response(
+            StatusCode::TOO_MANY_REQUESTS,
+            "{\"ok\":false,\"error\":\"Too many failed attempts\"}".to_string(),
+        );
+    }
+    let secret = extract_secret(&headers, &params);
+    if verify_secret_or_trusted(&state, &secret).is_none() {
+        record_pin_failure(&state.pin_fail_tracker, peer_ip);
+        return json_response(
+            StatusCode::UNAUTHORIZED,
+            "{\"ok\":false,\"error\":\"Unauthorized\"}".to_string(),
+        );
+    }
+    clear_pin_failure(&state.pin_fail_tracker, peer_ip);
+    if !state.permissions.allow_keyboard.load(Ordering::Relaxed) {
+        return json_response(
+            StatusCode::FORBIDDEN,
+            "{\"ok\":false,\"error\":\"Izin keyboard/clipboard dimatikan di laptop\"}".to_string(),
+        );
+    }
+    let res = tokio::task::spawn_blocking(input::get_clipboard_text)
+        .await
+        .unwrap_or_else(|e| Err(format!("Task error: {e}")));
+    match res {
+        Ok(text) => json_response(
+            StatusCode::OK,
+            format!("{{\"ok\":true,\"text\":\"{}\"}}", json_escape(&text)),
+        ),
+        Err(err) => json_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("{{\"ok\":false,\"error\":\"{}\"}}", json_escape(&err)),
+        ),
+    }
+}
+
+async fn clipboard_set_handler(
+    Extension(PeerIp(peer_ip)): Extension<PeerIp>,
+    headers: HeaderMap,
+    Query(params): Query<HashMap<String, String>>,
+    State(state): State<AppState>,
+    body: String,
+) -> Response {
+    if !check_pin_rate_limit(&state.pin_fail_tracker, peer_ip) {
+        return json_response(
+            StatusCode::TOO_MANY_REQUESTS,
+            "{\"ok\":false,\"error\":\"Too many failed attempts\"}".to_string(),
+        );
+    }
+    let secret = extract_secret(&headers, &params);
+    if verify_secret_or_trusted(&state, &secret).is_none() {
+        record_pin_failure(&state.pin_fail_tracker, peer_ip);
+        return json_response(
+            StatusCode::UNAUTHORIZED,
+            "{\"ok\":false,\"error\":\"Unauthorized\"}".to_string(),
+        );
+    }
+    clear_pin_failure(&state.pin_fail_tracker, peer_ip);
+    if !state.permissions.allow_keyboard.load(Ordering::Relaxed) {
+        return json_response(
+            StatusCode::FORBIDDEN,
+            "{\"ok\":false,\"error\":\"Izin keyboard/clipboard dimatikan di laptop\"}".to_string(),
+        );
+    }
+    if body.len() > 65_536 {
+        return json_response(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "{\"ok\":false,\"error\":\"Teks terlalu panjang (maks 64 KB)\"}".to_string(),
+        );
+    }
+    let do_paste = params
+        .get("paste")
+        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        .unwrap_or(false);
+    let wake = state.controls.wake_capture.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        input::set_clipboard_text(&body)?;
+        if do_paste {
+            std::thread::sleep(Duration::from_millis(25));
+            input::trigger_ctrl_v();
+            wake.store(true, Ordering::Relaxed);
+        }
+        Ok::<(), String>(())
+    })
+    .await
+    .unwrap_or_else(|e| Err(format!("Task error: {e}")));
+    match res {
+        Ok(()) => json_response(StatusCode::OK, "{\"ok\":true}".to_string()),
+        Err(err) => json_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("{{\"ok\":false,\"error\":\"{}\"}}", json_escape(&err)),
+        ),
+    }
+}
+
+async fn system_lock_handler(
+    Extension(PeerIp(peer_ip)): Extension<PeerIp>,
+    headers: HeaderMap,
+    Query(params): Query<HashMap<String, String>>,
+    State(state): State<AppState>,
+) -> Response {
+    if !check_pin_rate_limit(&state.pin_fail_tracker, peer_ip) {
+        return json_response(
+            StatusCode::TOO_MANY_REQUESTS,
+            "{\"ok\":false,\"error\":\"Too many failed attempts\"}".to_string(),
+        );
+    }
+    let secret = extract_secret(&headers, &params);
+    if verify_secret_or_trusted(&state, &secret).is_none() {
+        record_pin_failure(&state.pin_fail_tracker, peer_ip);
+        return json_response(
+            StatusCode::UNAUTHORIZED,
+            "{\"ok\":false,\"error\":\"Unauthorized\"}".to_string(),
+        );
+    }
+    clear_pin_failure(&state.pin_fail_tracker, peer_ip);
+    if !state.permissions.allow_keyboard.load(Ordering::Relaxed) {
+        return json_response(
+            StatusCode::FORBIDDEN,
+            "{\"ok\":false,\"error\":\"Izin keyboard dimatikan di laptop\"}".to_string(),
+        );
+    }
+    let ok = tokio::task::spawn_blocking(input::lock_workstation)
+        .await
+        .unwrap_or(false);
+    json_response(StatusCode::OK, format!("{{\"ok\":{ok}}}"))
 }
 
 async fn tailscale_handler(
@@ -783,6 +1500,8 @@ async fn tailscale_handler(
         .unwrap_or_else(|e| Err((format!("Task error: {e}"), None)));
 
     let fresh_net = detect_network_ips();
+    let ts_installed = check_tailscale_installed();
+    state.tailscale_installed.store(ts_installed, Ordering::Relaxed);
     let ts_json = json_string_array(&fresh_net.tailscale_ips);
     if let Ok(mut guard) = state.network.write() {
         *guard = fresh_net;
@@ -833,10 +1552,19 @@ async fn auth_check_handler(
     Query(params): Query<HashMap<String, String>>,
     State(state): State<AppState>,
 ) -> Response {
+    if !check_pin_rate_limit(&state.pin_fail_tracker, peer_ip) {
+        return (
+            StatusCode::TOO_MANY_REQUESTS,
+            "Too many failed PIN attempts. Wait 60s.",
+        )
+            .into_response();
+    }
     let secret = extract_secret(&headers, &params);
     let Some(matched_trusted) = verify_secret_or_trusted(&state, &secret) else {
+        record_pin_failure(&state.pin_fail_tracker, peer_ip);
         return (StatusCode::UNAUTHORIZED, "Unauthorized: invalid PIN/token").into_response();
     };
+    clear_pin_failure(&state.pin_fail_tracker, peer_ip);
 
     let device_id = sanitize_device_id(params.get("device_id").map(String::as_str));
     let eff_device_id = if device_id.is_empty() {
@@ -941,10 +1669,19 @@ async fn ws_handler(
     Query(params): Query<HashMap<String, String>>,
     State(state): State<AppState>,
 ) -> Response {
+    if !check_pin_rate_limit(&state.pin_fail_tracker, peer_ip) {
+        return (
+            StatusCode::TOO_MANY_REQUESTS,
+            "Too many failed PIN attempts. Wait 60s.",
+        )
+            .into_response();
+    }
     let secret = extract_secret(&headers, &params);
     let Some(matched_trusted) = verify_secret_or_trusted(&state, &secret) else {
+        record_pin_failure(&state.pin_fail_tracker, peer_ip);
         return (StatusCode::UNAUTHORIZED, "Unauthorized: invalid PIN/token").into_response();
     };
+    clear_pin_failure(&state.pin_fail_tracker, peer_ip);
 
     let raw_device_id = sanitize_device_id(params.get("device_id").map(String::as_str));
     let eff_device_id = if raw_device_id.is_empty() {
@@ -1002,10 +1739,12 @@ async fn ws_handler(
 
     let new_session_id = state.next_session_id.fetch_add(1, Ordering::SeqCst);
     let (cancel_tx, cancel_rx) = oneshot::channel::<()>();
+    let (done_tx, done_rx) = oneshot::channel::<()>();
 
     // Atomic per-session registration and seamless same-device takeover
     let mut conflict = false;
     let mut old_cancel: Option<oneshot::Sender<()>> = None;
+    let mut old_done: Option<oneshot::Receiver<()>> = None;
     {
         let Ok(mut ctrl_guard) = state.active_session_ctrl.lock() else {
             return (
@@ -1022,10 +1761,12 @@ async fn ws_handler(
                 conflict = true;
             } else {
                 old_cancel = existing.cancel_tx.take();
+                old_done = existing.done_rx.take();
                 *existing = ActiveSession {
                     id: new_session_id,
                     client: client.clone(),
                     cancel_tx: Some(cancel_tx),
+                    done_rx: Some(done_rx),
                 };
             }
         } else {
@@ -1033,6 +1774,7 @@ async fn ws_handler(
                 id: new_session_id,
                 client: client.clone(),
                 cancel_tx: Some(cancel_tx),
+                done_rx: Some(done_rx),
             });
         }
 
@@ -1055,13 +1797,595 @@ async fn ws_handler(
     if let Some(tx) = old_cancel {
         let _ = tx.send(());
     }
+    if let Some(rx) = old_done {
+        let _ = tokio::time::timeout(Duration::from_millis(350), rx).await;
+    }
 
     let is_wan = match peer_ip {
         IpAddr::V4(v4) => is_tailscale_ipv4(v4),
         IpAddr::V6(_) => false,
     };
 
-    ws.on_upgrade(move |socket| handle_socket(socket, state, new_session_id, cancel_rx, is_wan))
+    ws.on_upgrade(move |socket| {
+        handle_socket(socket, state, new_session_id, cancel_rx, done_tx, is_wan)
+    })
+}
+
+async fn rtc_offer_handler(
+    Extension(PeerIp(peer_ip)): Extension<PeerIp>,
+    headers: HeaderMap,
+    Query(params): Query<HashMap<String, String>>,
+    State(state): State<AppState>,
+    body: axum::body::Bytes,
+) -> Response {
+    if !check_pin_rate_limit(&state.pin_fail_tracker, peer_ip) {
+        return json_response(
+            StatusCode::TOO_MANY_REQUESTS,
+            "{\"error\":\"Too many failed PIN attempts. Wait 60s.\"}".to_string(),
+        );
+    }
+    let secret = extract_secret(&headers, &params);
+    let Some(matched_trusted) = verify_secret_or_trusted(&state, &secret) else {
+        record_pin_failure(&state.pin_fail_tracker, peer_ip);
+        return json_response(StatusCode::UNAUTHORIZED, "{\"error\":\"Unauthorized\"}".to_string());
+    };
+    clear_pin_failure(&state.pin_fail_tracker, peer_ip);
+
+    let raw_device_id = sanitize_device_id(params.get("device_id").map(String::as_str));
+    let eff_device_id = if raw_device_id.is_empty() {
+        matched_trusted
+            .as_ref()
+            .map(|d| d.id.clone())
+            .unwrap_or_default()
+    } else {
+        raw_device_id
+    };
+    let device = sanitize_device(params.get("device").map(String::as_str));
+    let peer_str = peer_ip.to_string();
+
+    let policy = state
+        .approval_policy
+        .read()
+        .map(|g| *g)
+        .unwrap_or(ApprovalPolicy::AutoPin);
+    let already_trusted =
+        matched_trusted.is_some() || find_trusted_by_id(&state, &eff_device_id).is_some();
+
+    if policy == ApprovalPolicy::ManualGate && !already_trusted {
+        let approved = params
+            .get("req_id")
+            .and_then(|id| {
+                state
+                    .pending_requests
+                    .write()
+                    .ok()
+                    .and_then(|mut guard| match guard.get(id).map(|r| r.status) {
+                        Some(PendingStatus::Approved) => {
+                            guard.remove(id);
+                            Some(true)
+                        }
+                        _ => None,
+                    })
+            })
+            .unwrap_or(false);
+        if !approved {
+            return json_response(
+                StatusCode::FORBIDDEN,
+                "{\"error\":\"Manual Gate: host approval required on PC\"}".to_string(),
+            );
+        }
+    }
+
+    if body.is_empty() || body.len() > 65536 {
+        return json_response(StatusCode::BAD_REQUEST, "{\"error\":\"Invalid SDP body\"}".to_string());
+    }
+    let Ok(offer_sdp) = std::str::from_utf8(&body).map(|s| s.to_owned()) else {
+        return json_response(StatusCode::BAD_REQUEST, "{\"error\":\"SDP must be UTF-8\"}".to_string());
+    };
+
+    let trusted = upsert_trusted_device(&state, &eff_device_id, &device, &peer_str);
+    let client = ConnectedClient {
+        ip: peer_str,
+        device: trusted.device_name,
+        device_id: trusted.id,
+        device_token: trusted.token,
+    };
+
+    let new_session_id = state.next_session_id.fetch_add(1, Ordering::SeqCst);
+    let (cancel_tx, cancel_rx) = oneshot::channel::<()>();
+    let (done_tx, done_rx) = oneshot::channel::<()>();
+
+    let mut conflict = false;
+    let mut old_cancel: Option<oneshot::Sender<()>> = None;
+    let mut old_done: Option<oneshot::Receiver<()>> = None;
+    {
+        let Ok(mut ctrl_guard) = state.active_session_ctrl.lock() else {
+            return json_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "{\"error\":\"Session lock poisoned\"}".to_string(),
+            );
+        };
+        if let Some(existing) = ctrl_guard.as_mut() {
+            let same_device = (!eff_device_id.is_empty() && existing.client.device_id == eff_device_id)
+                || (!secret.is_empty() && verify_token(&existing.client.device_token, &secret));
+            if !same_device {
+                conflict = true;
+            } else {
+                old_cancel = existing.cancel_tx.take();
+                old_done = existing.done_rx.take();
+                *existing = ActiveSession {
+                    id: new_session_id,
+                    client: client.clone(),
+                    cancel_tx: Some(cancel_tx),
+                    done_rx: Some(done_rx),
+                };
+            }
+        } else {
+            *ctrl_guard = Some(ActiveSession {
+                id: new_session_id,
+                client: client.clone(),
+                cancel_tx: Some(cancel_tx),
+                done_rx: Some(done_rx),
+            });
+        }
+        if !conflict {
+            if let Ok(mut g) = state.connected_client.write() {
+                *g = Some(client);
+            }
+            state.session_active.store(true, Ordering::SeqCst);
+        }
+    }
+
+    if conflict {
+        return json_response(
+            StatusCode::CONFLICT,
+            "{\"error\":\"Single-Session Lock\"}".to_string(),
+        );
+    }
+    if let Some(tx) = old_cancel {
+        let _ = tx.send(());
+    }
+    if let Some(rx) = old_done {
+        let _ = tokio::time::timeout(Duration::from_millis(350), rx).await;
+    }
+
+    let is_wan = match peer_ip {
+        IpAddr::V4(v4) => is_tailscale_ipv4(v4),
+        IpAddr::V6(_) => false,
+    };
+
+    match rtc::start_rtc_session(
+        offer_sdp,
+        state.clone(),
+        new_session_id,
+        cancel_rx,
+        done_tx,
+        is_wan,
+    )
+    .await
+    {
+        Ok((answer_sdp, desktop_w, desktop_h)) => json_response(
+            StatusCode::OK,
+            format!(
+                "{{\"sdp\":\"{}\",\"desktop_w\":{desktop_w},\"desktop_h\":{desktop_h}}}",
+                json_escape(&answer_sdp)
+            ),
+        ),
+        Err(err) => {
+            if let Ok(mut ctrl) = state.active_session_ctrl.lock() {
+                if ctrl.as_ref().map(|s| s.id) == Some(new_session_id) {
+                    *ctrl = None;
+                    state.session_active.store(false, Ordering::SeqCst);
+                }
+            }
+            json_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("{{\"error\":\"{}\"}}", json_escape(&err)),
+            )
+        }
+    }
+}
+
+async fn input_ws_handler(
+    headers: HeaderMap,
+    ws: WebSocketUpgrade,
+    Query(params): Query<HashMap<String, String>>,
+    State(state): State<AppState>,
+) -> Response {
+    let secret = extract_secret(&headers, &params);
+    if verify_secret_or_trusted(&state, &secret).is_none() {
+        return (StatusCode::UNAUTHORIZED, "Unauthorized: invalid PIN/token").into_response();
+    }
+    ws.on_upgrade(move |socket| handle_input_socket(socket, state))
+}
+
+struct InputWsGuard {
+    count: Arc<AtomicUsize>,
+}
+
+impl Drop for InputWsGuard {
+    fn drop(&mut self) {
+        self.count.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+async fn handle_input_socket(socket: WebSocket, state: AppState) {
+    state.input_ws_count.fetch_add(1, Ordering::SeqCst);
+    let _guard = InputWsGuard {
+        count: state.input_ws_count.clone(),
+    };
+
+    let (mut ws_tx, mut ws_rx) = socket.split();
+    let mut cursor_rx = state.cursor_rx.clone();
+    let _ = cursor_rx.borrow_and_update();
+    let mut cursor_shape_rx = state.cursor_shape_rx.clone();
+    {
+        let init_shape = cursor_shape_rx.borrow_and_update().clone();
+        if !init_shape.is_empty() {
+            let _ = ws_tx.send(Message::Binary(init_shape.as_ref().clone())).await;
+        }
+    }
+
+    let mut last_cursor_push = Instant::now() - Duration::from_secs(1);
+    let (init_cx, init_cy) = input::get_cursor_pos();
+    let mut pending_cursor: Option<[u8; 5]> = Some(encode_cursor_sync(init_cx, init_cy));
+    let mut last_client_msg = Instant::now();
+    let mut heartbeat_check = tokio::time::interval(Duration::from_secs(10));
+    let mut cursor_flush = tokio::time::interval(Duration::from_millis(12));
+
+    loop {
+        tokio::select! {
+            biased;
+            msg = ws_rx.next() => {
+                match msg {
+                    Some(Ok(Message::Binary(bytes))) => {
+                        last_client_msg = Instant::now();
+                        if let Some(cmd) = decode_client_message(&bytes) {
+                            match cmd {
+                                ClientMessage::MouseMove { dx, dy } => {
+                                    if state.permissions.allow_mouse.load(Ordering::Relaxed) {
+                                        input::move_mouse_rel(dx, dy);
+                                        let (cx, cy) = input::get_cursor_pos();
+                                        let pkt = encode_cursor_sync(cx, cy);
+                                        if last_cursor_push.elapsed() >= Duration::from_millis(12) {
+                                            pending_cursor = None;
+                                            if ws_tx.send(Message::Binary(pkt.to_vec())).await.is_err() {
+                                                break;
+                                            }
+                                            state.bytes_sent.fetch_add(pkt.len() as u64, Ordering::Relaxed);
+                                            last_cursor_push = Instant::now();
+                                        } else {
+                                            pending_cursor = Some(pkt);
+                                        }
+                                    }
+                                }
+                                ClientMessage::MouseAbs { x, y } => {
+                                    if state.permissions.allow_mouse.load(Ordering::Relaxed) {
+                                        input::move_mouse_abs(x, y);
+                                        state.controls.wake_capture.store(true, Ordering::Relaxed);
+                                        let (cx, cy) = input::get_cursor_pos();
+                                        let pkt = encode_cursor_sync(cx, cy);
+                                        pending_cursor = None;
+                                        if ws_tx.send(Message::Binary(pkt.to_vec())).await.is_err() {
+                                            break;
+                                        }
+                                        state.bytes_sent.fetch_add(pkt.len() as u64, Ordering::Relaxed);
+                                        last_cursor_push = Instant::now();
+                                    }
+                                }
+                                ClientMessage::MouseButton { button, action } => {
+                                    if state.permissions.allow_mouse.load(Ordering::Relaxed) {
+                                        input::mouse_button(button, action);
+                                        state.controls.wake_capture.store(true, Ordering::Relaxed);
+                                    }
+                                }
+                                ClientMessage::MouseScroll { scroll_x, scroll_y } => {
+                                    if state.permissions.allow_mouse.load(Ordering::Relaxed) {
+                                        input::mouse_scroll(scroll_x, scroll_y);
+                                        state.controls.wake_capture.store(true, Ordering::Relaxed);
+                                    }
+                                }
+                                ClientMessage::VkKey { vk_code, action } => {
+                                    if state.permissions.allow_keyboard.load(Ordering::Relaxed) {
+                                        input::key_vk(vk_code, action);
+                                        state.controls.wake_capture.store(true, Ordering::Relaxed);
+                                    }
+                                }
+                                ClientMessage::TextUtf8(text) => {
+                                    if state.permissions.allow_keyboard.load(Ordering::Relaxed) {
+                                        input::inject_unicode_text(&text);
+                                        state.controls.wake_capture.store(true, Ordering::Relaxed);
+                                    }
+                                }
+                                ClientMessage::RttPing { ts_ms, last_rtt } => {
+                                    state.controls.rtt_ms.store(last_rtt, Ordering::Relaxed);
+                                    let pong = encode_rtt_pong(ts_ms);
+                                    if ws_tx.send(Message::Binary(pong.to_vec())).await.is_err() {
+                                        break;
+                                    }
+                                    state.bytes_sent.fetch_add(pong.len() as u64, Ordering::Relaxed);
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    Some(Ok(Message::Ping(_))) | Some(Ok(Message::Pong(_))) | Some(Ok(Message::Text(_))) => {
+                        last_client_msg = Instant::now();
+                    }
+                    Some(Ok(Message::Close(frame))) => {
+                        let _ = ws_tx.send(Message::Close(frame)).await;
+                        let _ = ws_tx.close().await;
+                        break;
+                    }
+                    None | Some(Err(_)) => break,
+                }
+            }
+            res = cursor_shape_rx.changed() => {
+                if res.is_ok() {
+                    let pkt = cursor_shape_rx.borrow_and_update().clone();
+                    if !pkt.is_empty() {
+                        let len = pkt.len() as u64;
+                        if ws_tx.send(Message::Binary(pkt.as_ref().clone())).await.is_err() {
+                            break;
+                        }
+                        state.bytes_sent.fetch_add(len, Ordering::Relaxed);
+                    }
+                }
+            }
+            res = cursor_rx.changed() => {
+                if res.is_err() {
+                    break;
+                }
+                let pkt = *cursor_rx.borrow_and_update();
+                if last_cursor_push.elapsed() >= Duration::from_millis(12) {
+                    pending_cursor = None;
+                    let len = pkt.len() as u64;
+                    if ws_tx.send(Message::Binary(pkt.to_vec())).await.is_err() {
+                        break;
+                    }
+                    state.bytes_sent.fetch_add(len, Ordering::Relaxed);
+                    last_cursor_push = Instant::now();
+                } else {
+                    pending_cursor = Some(pkt);
+                }
+            }
+            _ = cursor_flush.tick(), if pending_cursor.is_some() => {
+                if last_cursor_push.elapsed() >= Duration::from_millis(12) {
+                    if let Some(pkt) = pending_cursor.take() {
+                        let len = pkt.len() as u64;
+                        if ws_tx.send(Message::Binary(pkt.to_vec())).await.is_err() {
+                            break;
+                        }
+                        state.bytes_sent.fetch_add(len, Ordering::Relaxed);
+                        last_cursor_push = Instant::now();
+                    }
+                }
+            }
+            _ = heartbeat_check.tick() => {
+                if last_client_msg.elapsed() >= Duration::from_secs(35) {
+                    let _ = ws_tx.send(Message::Close(None)).await;
+                    break;
+                }
+                if ws_tx.send(Message::Ping(Vec::new())).await.is_err() {
+                    break;
+                }
+            }
+        }
+    }
+}
+
+struct AudioWsGuard {
+    count: Arc<AtomicUsize>,
+    controls: AudioControls,
+}
+
+impl Drop for AudioWsGuard {
+    fn drop(&mut self) {
+        if self.count.fetch_sub(1, Ordering::SeqCst) == 1 {
+            self.controls.ws_audio_active.store(false, Ordering::SeqCst);
+            if !self.controls.rtc_audio_active.load(Ordering::Relaxed) {
+                self.controls.enabled.store(false, Ordering::SeqCst);
+                restore_laptop_mute_if_needed(&self.controls);
+            }
+        }
+    }
+}
+
+async fn audio_ws_handler(
+    headers: HeaderMap,
+    ws: WebSocketUpgrade,
+    Query(params): Query<HashMap<String, String>>,
+    State(state): State<AppState>,
+) -> Response {
+    let secret = extract_secret(&headers, &params);
+    if verify_secret_or_trusted(&state, &secret).is_none() {
+        return (StatusCode::UNAUTHORIZED, "Unauthorized: invalid PIN/token").into_response();
+    }
+    ws.on_upgrade(move |socket| handle_audio_socket(socket, state))
+}
+
+async fn handle_audio_socket(socket: WebSocket, state: AppState) {
+    state.audio_ws_count.fetch_add(1, Ordering::SeqCst);
+    state.audio_controls.ws_audio_active.store(true, Ordering::SeqCst);
+    state.audio_controls.enabled.store(true, Ordering::SeqCst);
+    let _guard = AudioWsGuard {
+        count: state.audio_ws_count.clone(),
+        controls: state.audio_controls.clone(),
+    };
+
+    let (mut ws_tx, mut ws_rx) = socket.split();
+    let mut audio_rx = state.audio_tx.subscribe();
+    let mut last_client_msg = Instant::now();
+    let mut heartbeat_check = tokio::time::interval(Duration::from_secs(10));
+
+    loop {
+        tokio::select! {
+            biased;
+            msg = ws_rx.next() => {
+                match msg {
+                    Some(Ok(Message::Binary(bytes))) => {
+                        last_client_msg = Instant::now();
+                        if let Some(cmd) = decode_client_message(&bytes) {
+                            match cmd {
+                                ClientMessage::RttPing { ts_ms, last_rtt } => {
+                                    state.controls.rtt_ms.store(last_rtt, Ordering::Relaxed);
+                                    let pong = encode_rtt_pong(ts_ms);
+                                    if ws_tx.send(Message::Binary(pong.to_vec())).await.is_err() {
+                                        break;
+                                    }
+                                    state.bytes_sent.fetch_add(pong.len() as u64, Ordering::Relaxed);
+                                }
+                                ClientMessage::AudioConfig(enable) => {
+                                    state.audio_controls.enabled.store(enable, Ordering::SeqCst);
+                                    if !enable {
+                                        restore_laptop_mute_if_needed(&state.audio_controls);
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    Some(Ok(Message::Ping(_))) | Some(Ok(Message::Pong(_))) | Some(Ok(Message::Text(_))) => {
+                        last_client_msg = Instant::now();
+                    }
+                    Some(Ok(Message::Close(frame))) => {
+                        let _ = ws_tx.send(Message::Close(frame)).await;
+                        let _ = ws_tx.close().await;
+                        break;
+                    }
+                    None | Some(Err(_)) => break,
+                }
+            }
+            _ = heartbeat_check.tick() => {
+                if last_client_msg.elapsed() >= Duration::from_secs(35) {
+                    let _ = ws_tx.send(Message::Close(None)).await;
+                    break;
+                }
+                if ws_tx.send(Message::Ping(Vec::new())).await.is_err() {
+                    break;
+                }
+            }
+            res = audio_rx.recv() => {
+                match res {
+                    Ok(pkt) => {
+                        if !state.audio_controls.enabled.load(Ordering::Relaxed) {
+                            continue;
+                        }
+                        let len = pkt.len() as u64;
+                        if ws_tx.send(Message::Binary((*pkt).clone())).await.is_err() {
+                            break;
+                        }
+                        state.bytes_sent.fetch_add(len, Ordering::Relaxed);
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                }
+            }
+        }
+    }
+}
+
+async fn build_audio_devices_json(state: &AppState, extra: Option<String>) -> String {
+    let devices = tokio::task::spawn_blocking(list_audio_outputs)
+        .await
+        .unwrap_or_default();
+    let phone_active = state.audio_controls.enabled.load(Ordering::Relaxed);
+    let mute_laptop = state.audio_controls.mute_laptop.load(Ordering::Relaxed);
+    let mut devs_json = String::from("[");
+    for (idx, d) in devices.iter().enumerate() {
+        if idx > 0 {
+            devs_json.push(',');
+        }
+        devs_json.push_str(&format!(
+            "{{\"id\":\"{}\",\"name\":\"{}\",\"is_default\":{}}}",
+            json_escape(&d.id),
+            json_escape(&d.name),
+            d.is_default
+        ));
+    }
+    devs_json.push(']');
+    let extra_str = extra.map(|e| format!(",{e}")).unwrap_or_default();
+    format!(
+        "{{\"phone_active\":{phone_active},\"mute_laptop\":{mute_laptop},\"devices\":{devs_json}{extra_str}}}"
+    )
+}
+
+async fn audio_devices_handler(
+    headers: HeaderMap,
+    Query(params): Query<HashMap<String, String>>,
+    State(state): State<AppState>,
+) -> Response {
+    let secret = extract_secret(&headers, &params);
+    if verify_secret_or_trusted(&state, &secret).is_none() {
+        return json_response(StatusCode::UNAUTHORIZED, "{\"error\":\"Unauthorized\"}".to_string());
+    }
+    let body = build_audio_devices_json(&state, None).await;
+    json_response(StatusCode::OK, body)
+}
+
+async fn audio_select_handler(
+    headers: HeaderMap,
+    Query(params): Query<HashMap<String, String>>,
+    State(state): State<AppState>,
+) -> Response {
+    let secret = extract_secret(&headers, &params);
+    if verify_secret_or_trusted(&state, &secret).is_none() {
+        return json_response(StatusCode::UNAUTHORIZED, "{\"error\":\"Unauthorized\"}".to_string());
+    }
+    let target = params
+        .get("target")
+        .map(|s| s.trim().to_string())
+        .unwrap_or_default();
+    let mute_param = params.get("mute_laptop").map(|s| s.trim());
+
+    let mut err_msg: Option<String> = None;
+    if target == "phone" {
+        if let Some(m) = mute_param {
+            let want_mute = m == "1" || m.eq_ignore_ascii_case("true");
+            state.audio_controls.mute_laptop.store(want_mute, Ordering::SeqCst);
+            let ctrl = state.audio_controls.clone();
+            let _ = tokio::task::spawn_blocking(move || apply_laptop_mute(&ctrl, want_mute)).await;
+        }
+        state.audio_controls.enabled.store(true, Ordering::SeqCst);
+        if state.controls.rtc_active.load(Ordering::Relaxed) {
+            state.audio_controls.rtc_audio_active.store(true, Ordering::SeqCst);
+        }
+    } else if target == "laptop" {
+        state.audio_controls.enabled.store(false, Ordering::SeqCst);
+        state.audio_controls.rtc_audio_active.store(false, Ordering::SeqCst);
+        let ctrl = state.audio_controls.clone();
+        let _ = tokio::task::spawn_blocking(move || restore_laptop_mute_if_needed(&ctrl)).await;
+    } else if !target.is_empty() {
+        state.audio_controls.enabled.store(false, Ordering::SeqCst);
+        state.audio_controls.rtc_audio_active.store(false, Ordering::SeqCst);
+        let ctrl = state.audio_controls.clone();
+        let _ = tokio::task::spawn_blocking(move || restore_laptop_mute_if_needed(&ctrl)).await;
+        let id_owned = target.clone();
+        match tokio::task::spawn_blocking(move || set_default_audio_output(&id_owned)).await {
+            Ok(Ok(())) => {
+                state.audio_controls.reinit.store(true, Ordering::SeqCst);
+            }
+            Ok(Err(e)) => err_msg = Some(e),
+            Err(e) => err_msg = Some(e.to_string()),
+        }
+    } else if let Some(m) = mute_param {
+        let want_mute = m == "1" || m.eq_ignore_ascii_case("true");
+        state.audio_controls.mute_laptop.store(want_mute, Ordering::SeqCst);
+        let ctrl = state.audio_controls.clone();
+        let _ = tokio::task::spawn_blocking(move || apply_laptop_mute(&ctrl, want_mute)).await;
+    }
+
+    let extra = match err_msg {
+        Some(e) => format!("\"ok\":false,\"error\":\"{}\"", json_escape(&e)),
+        None => "\"ok\":true".to_string(),
+    };
+    let status = if extra.contains("\"ok\":true") {
+        StatusCode::OK
+    } else {
+        StatusCode::INTERNAL_SERVER_ERROR
+    };
+    let body = build_audio_devices_json(&state, Some(extra)).await;
+    json_response(status, body)
 }
 
 async fn handle_socket(
@@ -1069,11 +2393,13 @@ async fn handle_socket(
     state: AppState,
     session_id: u64,
     mut cancel_rx: oneshot::Receiver<()>,
+    done_tx: oneshot::Sender<()>,
     is_wan: bool,
 ) {
     struct SessionGuard {
         session_id: u64,
         state: AppState,
+        done_tx: Option<oneshot::Sender<()>>,
     }
     impl Drop for SessionGuard {
         fn drop(&mut self) {
@@ -1091,12 +2417,21 @@ async fn handle_socket(
             if should_clear {
                 self.state.controls.has_client.store(false, Ordering::SeqCst);
                 self.state.controls.is_wan_client.store(false, Ordering::Relaxed);
+                self.state.controls.use_h264.store(false, Ordering::Release);
                 self.state.controls.frame_queued.store(false, Ordering::Release);
                 self.state.controls.in_flight_frames.store(0, Ordering::Release);
+                self.state.controls.max_client_w.store(0, Ordering::Relaxed);
+                self.state.controls.max_client_h.store(0, Ordering::Relaxed);
+                self.state.audio_controls.ultra_eco.store(false, Ordering::Relaxed);
+                self.state.audio_controls.enabled.store(false, Ordering::SeqCst);
+                restore_laptop_mute_if_needed(&self.state.audio_controls);
                 self.state.session_active.store(false, Ordering::SeqCst);
                 if let Ok(mut g) = self.state.connected_client.write() {
                     *g = None;
                 }
+            }
+            if let Some(tx) = self.done_tx.take() {
+                let _ = tx.send(());
             }
         }
     }
@@ -1104,6 +2439,7 @@ async fn handle_socket(
     let _guard = SessionGuard {
         session_id,
         state: state.clone(),
+        done_tx: Some(done_tx),
     };
 
     if let Ok(g) = state.connected_client.read() {
@@ -1118,6 +2454,8 @@ async fn handle_socket(
     }
 
     state.controls.is_wan_client.store(is_wan, Ordering::Relaxed);
+    state.controls.rtc_active.store(false, Ordering::Release);
+    state.controls.use_h264.store(false, Ordering::Release);
     state.controls.frame_queued.store(false, Ordering::Release);
     state.controls.in_flight_frames.store(0, Ordering::Release);
     state.controls.force_keyframe.store(true, Ordering::Relaxed);
@@ -1126,78 +2464,33 @@ async fn handle_socket(
     let (mut ws_tx, mut ws_rx) = socket.split();
     let mut frame_rx = state.frame_rx.clone();
     let mut cursor_rx = state.cursor_rx.clone();
+    let mut audio_rx = state.audio_tx.subscribe();
     let _ = frame_rx.borrow_and_update();
+    let _ = cursor_rx.borrow_and_update();
 
     let mut oldest_inflight_at: Option<Instant> = None;
     let mut last_cursor_push = Instant::now() - Duration::from_secs(1);
+    let (init_cx, init_cy) = input::get_cursor_pos();
+    let mut pending_cursor: Option<[u8; 5]> = Some(encode_cursor_sync(init_cx, init_cy));
     let mut last_client_msg = Instant::now();
     let mut heartbeat_check = tokio::time::interval(Duration::from_secs(10));
-    let mut ack_watchdog = tokio::time::interval(Duration::from_millis(150));
-    let close_reason;
+    let mut ack_watchdog = tokio::time::interval(Duration::from_millis(100));
+    let mut cursor_flush = tokio::time::interval(Duration::from_millis(25));
+    let watchdog_limit = if is_wan {
+        Duration::from_millis(480)
+    } else {
+        Duration::from_millis(220)
+    };
+    let close_reason: String;
 
     loop {
         tokio::select! {
+            biased;
             _ = &mut cancel_rx => {
-                close_reason = "taken_over_or_revoked";
+                close_reason = "taken_over_or_revoked".to_string();
                 let _ = ws_tx.send(Message::Close(None)).await;
                 let _ = ws_tx.close().await;
                 break;
-            }
-            _ = heartbeat_check.tick() => {
-                if last_client_msg.elapsed() >= Duration::from_secs(35) {
-                    close_reason = "heartbeat_timeout";
-                    let _ = ws_tx.send(Message::Close(None)).await;
-                    let _ = ws_tx.close().await;
-                    break;
-                }
-                if ws_tx.send(Message::Ping(Vec::new())).await.is_err() {
-                    close_reason = "ping_send_failed";
-                    break;
-                }
-            }
-            _ = ack_watchdog.tick() => {
-                if oldest_inflight_at.map(|t| t.elapsed() >= Duration::from_millis(450)).unwrap_or(false) {
-                    oldest_inflight_at = None;
-                    state.controls.frame_queued.store(false, Ordering::Release);
-                    state.controls.in_flight_frames.store(0, Ordering::Release);
-                    state.controls.wake_capture.store(true, Ordering::Relaxed);
-                }
-            }
-            res = frame_rx.changed() => {
-                if res.is_err() {
-                    close_reason = "frame_channel_closed";
-                    break;
-                }
-                let pkt = frame_rx.borrow_and_update().clone();
-                state.controls.frame_queued.store(false, Ordering::Release);
-                if !pkt.is_empty() {
-                    let len = pkt.len() as u64;
-                    if ws_tx.send(Message::Binary((*pkt).clone())).await.is_err() {
-                        close_reason = "frame_send_failed";
-                        break;
-                    }
-                    state.bytes_sent.fetch_add(len, Ordering::Relaxed);
-                    state.controls.in_flight_frames.fetch_add(1, Ordering::AcqRel);
-                    if oldest_inflight_at.is_none() {
-                        oldest_inflight_at = Some(Instant::now());
-                    }
-                }
-            }
-            res = cursor_rx.changed() => {
-                if res.is_err() {
-                    close_reason = "cursor_channel_closed";
-                    break;
-                }
-                let pkt = *cursor_rx.borrow_and_update();
-                if last_cursor_push.elapsed() >= Duration::from_millis(33) {
-                    let len = pkt.len() as u64;
-                    if ws_tx.send(Message::Binary(pkt.to_vec())).await.is_err() {
-                        close_reason = "cursor_send_failed";
-                        break;
-                    }
-                    state.bytes_sent.fetch_add(len, Ordering::Relaxed);
-                    last_cursor_push = Instant::now();
-                }
             }
             msg = ws_rx.next() => {
                 match msg {
@@ -1208,16 +2501,34 @@ async fn handle_socket(
                                 ClientMessage::MouseMove { dx, dy } => {
                                     if state.permissions.allow_mouse.load(Ordering::Relaxed) {
                                         input::move_mouse_rel(dx, dy);
-                                        if last_cursor_push.elapsed() >= Duration::from_millis(33) {
-                                            let (cx, cy) = input::get_cursor_pos();
-                                            let pkt = encode_cursor_sync(cx, cy);
+                                        let (cx, cy) = input::get_cursor_pos();
+                                        let pkt = encode_cursor_sync(cx, cy);
+                                        if last_cursor_push.elapsed() >= Duration::from_millis(24) {
+                                            pending_cursor = None;
                                             if ws_tx.send(Message::Binary(pkt.to_vec())).await.is_err() {
-                                                close_reason = "mouse_cursor_send_failed";
+                                                close_reason = "mouse_cursor_send_failed".to_string();
                                                 break;
                                             }
                                             state.bytes_sent.fetch_add(pkt.len() as u64, Ordering::Relaxed);
                                             last_cursor_push = Instant::now();
+                                        } else {
+                                            pending_cursor = Some(pkt);
                                         }
+                                    }
+                                }
+                                ClientMessage::MouseAbs { x, y } => {
+                                    if state.permissions.allow_mouse.load(Ordering::Relaxed) {
+                                        input::move_mouse_abs(x, y);
+                                        state.controls.wake_capture.store(true, Ordering::Relaxed);
+                                        let (cx, cy) = input::get_cursor_pos();
+                                        let pkt = encode_cursor_sync(cx, cy);
+                                        pending_cursor = None;
+                                        if ws_tx.send(Message::Binary(pkt.to_vec())).await.is_err() {
+                                            close_reason = "mouse_cursor_send_failed".to_string();
+                                            break;
+                                        }
+                                        state.bytes_sent.fetch_add(pkt.len() as u64, Ordering::Relaxed);
+                                        last_cursor_push = Instant::now();
                                     }
                                 }
                                 ClientMessage::MouseButton { button, action } => {
@@ -1245,13 +2556,16 @@ async fn handle_socket(
                                     }
                                 }
                                 ClientMessage::StreamConfig { quality, max_fps } => {
+                                    state.audio_controls.ultra_eco.store(quality <= 30, Ordering::Relaxed);
                                     let prev_fps = state.controls.max_fps.swap(max_fps, Ordering::Relaxed);
-                                    state.controls.quality.store(quality, Ordering::Relaxed);
-                                    if prev_fps == 0 && max_fps > 0 {
+                                    let prev_q = state.controls.quality.swap(quality, Ordering::Relaxed);
+                                    if (prev_fps == 0 && max_fps > 0) || prev_q != quality {
                                         oldest_inflight_at = None;
                                         state.controls.frame_queued.store(false, Ordering::Release);
                                         state.controls.in_flight_frames.store(0, Ordering::Release);
                                         state.controls.force_keyframe.store(true, Ordering::Relaxed);
+                                    }
+                                    if prev_fps != max_fps || prev_q != quality {
                                         state.controls.wake_capture.store(true, Ordering::Relaxed);
                                     }
                                 }
@@ -1259,7 +2573,7 @@ async fn handle_socket(
                                     state.controls.rtt_ms.store(last_rtt, Ordering::Relaxed);
                                     let pong = encode_rtt_pong(ts_ms);
                                     if ws_tx.send(Message::Binary(pong.to_vec())).await.is_err() {
-                                        close_reason = "pong_send_failed";
+                                        close_reason = "pong_send_failed".to_string();
                                         break;
                                     }
                                     state.bytes_sent.fetch_add(pong.len() as u64, Ordering::Relaxed);
@@ -1279,6 +2593,32 @@ async fn handle_socket(
                                     }
                                     state.controls.wake_capture.store(true, Ordering::Relaxed);
                                 }
+                                ClientMessage::SetCodec(mode) => {
+                                    let h264_on = mode == 1;
+                                    let prev = state.controls.use_h264.swap(h264_on, Ordering::SeqCst);
+                                    if prev != h264_on {
+                                        oldest_inflight_at = None;
+                                        state.controls.frame_queued.store(false, Ordering::Release);
+                                        state.controls.in_flight_frames.store(0, Ordering::Release);
+                                        state.controls.force_keyframe.store(true, Ordering::Relaxed);
+                                        state.controls.wake_capture.store(true, Ordering::Relaxed);
+                                    }
+                                }
+                                ClientMessage::AudioConfig(enable) => {
+                                    state.audio_controls.enabled.store(enable, Ordering::SeqCst);
+                                }
+                                ClientMessage::RequestKeyframe => {
+                                    state.controls.force_keyframe.store(true, Ordering::Relaxed);
+                                    state.controls.wake_capture.store(true, Ordering::Relaxed);
+                                }
+                                ClientMessage::ViewportHint { max_w, max_h } => {
+                                    let pw = state.controls.max_client_w.swap(max_w, Ordering::Relaxed);
+                                    let ph = state.controls.max_client_h.swap(max_h, Ordering::Relaxed);
+                                    if pw != max_w || ph != max_h {
+                                        state.controls.force_keyframe.store(true, Ordering::Relaxed);
+                                        state.controls.wake_capture.store(true, Ordering::Relaxed);
+                                    }
+                                }
                             }
                         }
                     }
@@ -1286,48 +2626,108 @@ async fn handle_socket(
                         last_client_msg = Instant::now();
                     }
                     Some(Ok(Message::Close(frame))) => {
-                        close_reason = "client_close";
+                        close_reason = "client_close".to_string();
                         let _ = ws_tx.send(Message::Close(frame)).await;
                         let _ = ws_tx.close().await;
                         break;
                     }
                     None => {
-                        close_reason = "ws_stream_eof";
+                        close_reason = "ws_stream_eof".to_string();
                         break;
                     }
-                    Some(Err(_)) => {
-                        close_reason = "ws_stream_error";
+                    Some(Err(e)) => {
+                        close_reason = format!("ws_stream_error: {e}");
                         break;
                     }
+                }
+            }
+            res = cursor_rx.changed() => {
+                if res.is_err() {
+                    close_reason = "cursor_channel_closed".to_string();
+                    break;
+                }
+                let pkt = *cursor_rx.borrow_and_update();
+                if state.input_ws_count.load(Ordering::Relaxed) > 0 {
+                    pending_cursor = None;
+                } else if last_cursor_push.elapsed() >= Duration::from_millis(24) {
+                    pending_cursor = None;
+                    let len = pkt.len() as u64;
+                    if let Err(e) = ws_tx.send(Message::Binary(pkt.to_vec())).await {
+                        close_reason = format!("cursor_send_failed: {e}");
+                        break;
+                    }
+                    state.bytes_sent.fetch_add(len, Ordering::Relaxed);
+                    last_cursor_push = Instant::now();
+                } else {
+                    pending_cursor = Some(pkt);
+                }
+            }
+            _ = cursor_flush.tick(), if pending_cursor.is_some() && state.input_ws_count.load(Ordering::Relaxed) == 0 => {
+                if last_cursor_push.elapsed() >= Duration::from_millis(24) {
+                    if let Some(pkt) = pending_cursor.take() {
+                        let len = pkt.len() as u64;
+                        if let Err(e) = ws_tx.send(Message::Binary(pkt.to_vec())).await {
+                            close_reason = format!("cursor_flush_failed: {e}");
+                            break;
+                        }
+                        state.bytes_sent.fetch_add(len, Ordering::Relaxed);
+                        last_cursor_push = Instant::now();
+                    }
+                }
+            }
+            _ = ack_watchdog.tick() => {
+                if oldest_inflight_at.map(|t| t.elapsed() >= watchdog_limit).unwrap_or(false) {
+                    oldest_inflight_at = None;
+                    state.controls.frame_queued.store(false, Ordering::Release);
+                    state.controls.in_flight_frames.store(0, Ordering::Release);
+                    state.controls.wake_capture.store(true, Ordering::Relaxed);
+                }
+            }
+            _ = heartbeat_check.tick() => {
+                if last_client_msg.elapsed() >= Duration::from_secs(35) {
+                    close_reason = "heartbeat_timeout".to_string();
+                    let _ = ws_tx.send(Message::Close(None)).await;
+                    let _ = ws_tx.close().await;
+                    break;
+                }
+                if ws_tx.send(Message::Ping(Vec::new())).await.is_err() {
+                    close_reason = "ping_send_failed".to_string();
+                    break;
+                }
+            }
+            res = frame_rx.changed() => {
+                if res.is_err() {
+                    close_reason = "frame_channel_closed".to_string();
+                    break;
+                }
+                let pkt = frame_rx.borrow_and_update().clone();
+                state.controls.frame_queued.store(false, Ordering::Release);
+                if !pkt.is_empty() {
+                    let len = pkt.len() as u64;
+                    if let Err(e) = ws_tx.send(Message::Binary((*pkt).clone())).await {
+                        close_reason = format!("frame_send_failed: {e}");
+                        break;
+                    }
+                    state.bytes_sent.fetch_add(len, Ordering::Relaxed);
+                    state.controls.in_flight_frames.fetch_add(1, Ordering::AcqRel);
+                    if oldest_inflight_at.is_none() {
+                        oldest_inflight_at = Some(Instant::now());
+                    }
+                }
+            }
+            res = audio_rx.recv(), if state.audio_controls.enabled.load(Ordering::Relaxed) && state.audio_ws_count.load(Ordering::Relaxed) == 0 => {
+                if let Ok(pkt) = res {
+                    let len = pkt.len() as u64;
+                    if ws_tx.send(Message::Binary((*pkt).clone())).await.is_err() {
+                        close_reason = "audio_send_failed".to_string();
+                        break;
+                    }
+                    state.bytes_sent.fetch_add(len, Ordering::Relaxed);
                 }
             }
         }
     }
     println!("[WS] closed #{session_id}: {close_reason}");
-}
-
-fn load_tls_acceptor(cert_path: &str, key_path: &str) -> Result<TlsAcceptor, String> {
-    let cert_file = fs::File::open(cert_path).map_err(|e| format!("TLS cert open: {e}"))?;
-    let key_file = fs::File::open(key_path).map_err(|e| format!("TLS key open: {e}"))?;
-
-    let certs: Vec<CertificateDer<'static>> =
-        rustls_pemfile::certs(&mut BufReader::new(cert_file))
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|e| format!("TLS cert parse: {e}"))?;
-
-    let key: PrivateKeyDer<'static> = rustls_pemfile::private_key(&mut BufReader::new(key_file))
-        .map_err(|e| format!("TLS key parse: {e}"))?
-        .ok_or_else(|| "No private key found in TLS_KEY".to_string())?;
-
-    let provider = Arc::new(rustls_rustcrypto::provider());
-    let tls_cfg = rustls::ServerConfig::builder_with_provider(provider)
-        .with_safe_default_protocol_versions()
-        .map_err(|e| format!("TLS protocol versions: {e}"))?
-        .with_no_client_auth()
-        .with_single_cert(certs, key)
-        .map_err(|e| format!("TLS config: {e}"))?;
-
-    Ok(TlsAcceptor::from(Arc::new(tls_cfg)))
 }
 
 async fn serve_listener(listener: TcpListener, app: Router, tls: Option<TlsAcceptor>) {
@@ -1364,10 +2764,36 @@ async fn serve_listener(listener: TcpListener, app: Router, tls: Option<TlsAccep
     }
 }
 
-#[tokio::main]
+#[tokio::main(flavor = "multi_thread", worker_threads = 2)]
 async fn main() {
     input::enable_dpi_awareness();
     let config = Arc::new(load_config());
+    let no_single = std::env::var("NO_SINGLE_INSTANCE")
+        .map(|v| v == "1")
+        .unwrap_or(false);
+    let _instance_guard = if no_single {
+        None
+    } else {
+        match tray::acquire_single_instance(config.port) {
+            Some(guard) => Some(guard),
+            None => {
+                println!(
+                    "[REMOTE.LAPTOP] Instance sudah berjalan di port {} — membuka Host Console...",
+                    config.port
+                );
+                if config.open_browser {
+                    let url = format!("http://127.0.0.1:{}/host", config.port);
+                    let _ = std::process::Command::new("cmd")
+                        .args(["/C", "start", "", &url])
+                        .spawn();
+                }
+                return;
+            }
+        }
+    };
+    let autostart_enabled = Arc::new(AtomicBool::new(tray::check_autostart_enabled()));
+    let firewall_ready = Arc::new(AtomicBool::new(check_firewall_rule_exists()));
+    let tailscale_installed = Arc::new(AtomicBool::new(check_tailscale_installed()));
     let controls = StreamControls::new(config.default_quality, config.max_fps);
     let permissions = Permissions {
         allow_screen: controls.allow_screen.clone(),
@@ -1376,28 +2802,36 @@ async fn main() {
         force_eco: controls.force_eco.clone(),
         keep_awake: controls.keep_awake_always.clone(),
     };
-    let (frame_rx, cursor_rx) = spawn_screen_worker(controls.clone());
+    let screen_ch = spawn_screen_worker(controls.clone());
+    let audio_controls = AudioControls::new();
+    let (audio_tx, rtc_audio_tx) = spawn_audio_worker(audio_controls.clone());
 
-    let tls = match (&config.tls_cert, &config.tls_key) {
-        (Some(c), Some(k)) => match load_tls_acceptor(c, k) {
-            Ok(acc) => Some(acc),
-            Err(e) => {
-                eprintln!("[REMOTE.LAPTOP] TLS disabled ({e})");
-                None
-            }
-        },
-        _ => None,
-    };
-    let scheme: &'static str = if tls.is_some() { "https" } else { "http" };
+    let auto_tls = tls::init_auto_tls(
+        config.port,
+        config.tls_cert.as_deref(),
+        config.tls_key.as_deref(),
+        &config.lan_ips,
+        &config.tailscale_ips,
+        &config.ipv6_ips,
+    );
+    let scheme: &'static str = "http";
+    let https_port = auto_tls.as_ref().map(|t| t.https_port);
+    let tailscale_dns = auto_tls.as_ref().and_then(|t| t.tailscale_dns.clone());
+    let tls_acceptor = auto_tls.as_ref().map(|t| t.acceptor.clone());
+    let tls_kind = auto_tls.as_ref().map(|t| t.cert_kind).unwrap_or("off");
 
     let initial_net = NetworkSnapshot {
         lan_ips: config.lan_ips.clone(),
         tailscale_ips: config.tailscale_ips.clone(),
+        ipv6_ips: config.ipv6_ips.clone(),
     };
 
     let state = AppState {
         config: config.clone(),
         scheme,
+        https_port,
+        tailscale_dns: tailscale_dns.clone(),
+        tls_kind,
         auth_token: Arc::new(RwLock::new(config.auth_token.clone())),
         session_pin: Arc::new(RwLock::new(config.session_pin.clone())),
         approval_policy: Arc::new(RwLock::new(ApprovalPolicy::AutoPin)),
@@ -1405,14 +2839,25 @@ async fn main() {
         pending_requests: Arc::new(RwLock::new(HashMap::new())),
         trusted_devices: Arc::new(RwLock::new(load_trusted_devices())),
         connected_client: Arc::new(RwLock::new(None)),
-        network: Arc::new(RwLock::new(initial_net)),
+        network: Arc::new(RwLock::new(initial_net.clone())),
+        pin_fail_tracker: Arc::new(Mutex::new(HashMap::new())),
         session_active: Arc::new(AtomicBool::new(false)),
+        input_ws_count: Arc::new(AtomicUsize::new(0)),
         bytes_sent: Arc::new(AtomicU64::new(0)),
         active_session_ctrl: Arc::new(Mutex::new(None)),
         next_session_id: Arc::new(AtomicU64::new(1)),
         controls,
-        frame_rx,
-        cursor_rx,
+        frame_rx: screen_ch.frame_rx,
+        cursor_rx: screen_ch.cursor_rx,
+        cursor_shape_rx: screen_ch.cursor_shape_rx,
+        rtc_video_tx: screen_ch.rtc_video_tx,
+        audio_controls,
+        audio_tx,
+        rtc_audio_tx,
+        audio_ws_count: Arc::new(AtomicUsize::new(0)),
+        autostart_enabled,
+        firewall_ready,
+        tailscale_installed,
     };
 
     let app = Router::new()
@@ -1424,11 +2869,26 @@ async fn main() {
         .route("/api/permissions", post(permissions_handler))
         .route("/api/firewall", post(firewall_handler))
         .route("/api/tailscale", post(tailscale_handler))
+        .route("/api/autostart", post(autostart_handler))
+        .route("/api/clipboard", get(clipboard_get_handler).post(clipboard_set_handler))
+        .route("/api/files/list", get(files_list_handler))
+        .route("/api/files/download", get(files_download_handler))
+        .route(
+            "/api/files/upload",
+            post(files_upload_handler).layer(DefaultBodyLimit::max(MAX_UPLOAD_BYTES)),
+        )
+        .route("/api/system/lock", post(system_lock_handler))
         .route("/api/approve", post(approve_handler))
         .route("/api/deny", post(deny_handler))
         .route("/api/disconnect", post(disconnect_handler))
         .route("/api/check", get(auth_check_handler))
+        .route("/api/audio/devices", get(audio_devices_handler))
+        .route("/api/audio/select", post(audio_select_handler))
+        .route("/api/rtc/offer", post(rtc_offer_handler))
+        .route("/api/rtc/config", get(rtc_config_handler))
         .route("/ws", get(ws_handler))
+        .route("/ws-input", get(input_ws_handler))
+        .route("/ws-audio", get(audio_ws_handler))
         .fallback(static_handler)
         .with_state(state.clone());
 
@@ -1448,6 +2908,15 @@ async fn main() {
         std::process::exit(1);
     }
 
+    let mut bound_https_listeners = Vec::new();
+    if let (Some(hp), Some(_)) = (https_port, tls_acceptor.as_ref()) {
+        for addr in build_bind_addrs(config.mode, hp, &initial_net) {
+            if let Ok(listener) = TcpListener::bind(addr).await {
+                bound_https_listeners.push(listener);
+            }
+        }
+    }
+
     let tab = if config.mode == BindMode::Internet {
         "internet"
     } else {
@@ -1456,7 +2925,7 @@ async fn main() {
     let host_url = format!("{scheme}://127.0.0.1:{}/host?tab={tab}", config.port);
 
     println!("====================================================");
-    println!("  REMOTE.LAPTOP // PHONE PAIRING GATE (RUST)");
+    println!("  REMOTE.LAPTOP v{APP_VERSION} // PHONE PAIRING GATE (RUST)");
     println!("  SESSION PIN   : {}", config.session_pin);
     println!("  HOST CONSOLE  : {host_url}");
     if config.lan_ips.is_empty() {
@@ -1470,7 +2939,14 @@ async fn main() {
         println!("  TAILSCALE     : Not detected yet (install/login Tailscale for Internet)");
     } else {
         for ts in &config.tailscale_ips {
-            println!("  INTERNET URL  : {scheme}://{ts}:{}/?pin={}&mode=eco", config.port, config.session_pin);
+            println!("  INTERNET URL  : {scheme}://{ts}:{}/?pin={}", config.port, config.session_pin);
+        }
+    }
+    if let Some(hp) = https_port {
+        if let Some(ref dns) = tailscale_dns {
+            println!("  HTTPS H.264   : https://{dns}:{hp}/?pin={} ({tls_kind})", config.session_pin);
+        } else if let Some(ip) = config.lan_ips.first() {
+            println!("  HTTPS H.264   : https://{ip}:{hp}/?pin={} ({tls_kind})", config.session_pin);
         }
     }
     println!("  AUTH TOKEN    : {} (saved in .env)", config.auth_token);
@@ -1479,7 +2955,13 @@ async fn main() {
     let mut handles = Vec::new();
     for listener in bound_listeners {
         let app_c = app.clone();
-        let tls_c = tls.clone();
+        handles.push(tokio::spawn(async move {
+            serve_listener(listener, app_c, None).await;
+        }));
+    }
+    for listener in bound_https_listeners {
+        let app_c = app.clone();
+        let tls_c = tls_acceptor.clone();
         handles.push(tokio::spawn(async move {
             serve_listener(listener, app_c, tls_c).await;
         }));
@@ -1487,12 +2969,17 @@ async fn main() {
 
     let watcher_state = state.clone();
     let watcher_app = app.clone();
-    let watcher_tls = tls.clone();
+    let watcher_tls = tls_acceptor.clone();
     handles.push(tokio::spawn(async move {
         let mut known_ips = bound_ips;
         loop {
-            tokio::time::sleep(Duration::from_secs(4)).await;
-            let net = detect_network_ips();
+            tokio::time::sleep(Duration::from_secs(12)).await;
+            if watcher_state.session_active.load(Ordering::Relaxed) {
+                continue;
+            }
+            let Ok(net) = tokio::task::spawn_blocking(detect_network_ips).await else {
+                continue;
+            };
             let desired = build_bind_addrs(watcher_state.config.mode, watcher_state.config.port, &net);
             if let Ok(mut guard) = watcher_state.network.write() {
                 *guard = net;
@@ -1503,15 +2990,102 @@ async fn main() {
                         known_ips.insert(addr.ip());
                         println!("[REMOTE.LAPTOP] Bound new interface: {addr}");
                         let app_c = watcher_app.clone();
-                        let tls_c = watcher_tls.clone();
                         tokio::spawn(async move {
-                            serve_listener(listener, app_c, tls_c).await;
+                            serve_listener(listener, app_c, None).await;
                         });
+                        if let (Some(hp), Some(ref tls_c)) = (https_port, watcher_tls.as_ref()) {
+                            let https_addr = std::net::SocketAddr::new(addr.ip(), hp);
+                            if let Ok(h_listener) = TcpListener::bind(https_addr).await {
+                                let app_h = watcher_app.clone();
+                                let tls_h = Some(TlsAcceptor::clone(tls_c));
+                                tokio::spawn(async move {
+                                    serve_listener(h_listener, app_h, tls_h).await;
+                                });
+                            }
+                        }
                     }
                 }
             }
         }
     }));
+
+    if config.tray_mode && config.open_browser {
+        tray::hide_console_window();
+    }
+
+    // Optional IPv6 global/dual-stack listeners (HTTP + HTTPS) for direct ISP IPv6 access
+    if let Ok(v6_listener) = TcpListener::bind(std::net::SocketAddr::new(
+        IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED),
+        config.port,
+    ))
+    .await
+    {
+        let app_v6 = app.clone();
+        handles.push(tokio::spawn(async move {
+            serve_listener(v6_listener, app_v6, None).await;
+        }));
+    }
+    if let (Some(hp), Some(ref tls_c)) = (https_port, tls_acceptor.as_ref()) {
+        if let Ok(v6_https_listener) = TcpListener::bind(std::net::SocketAddr::new(
+            IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED),
+            hp,
+        ))
+        .await
+        {
+            let app_v6h = app.clone();
+            let tls_v6h = Some(TlsAcceptor::clone(tls_c));
+            handles.push(tokio::spawn(async move {
+                serve_listener(v6_https_listener, app_v6h, tls_v6h).await;
+            }));
+        }
+    }
+
+    let (shutdown_tx, mut shutdown_rx) = oneshot::channel::<()>();
+    let disable_tray = std::env::var("NO_TRAY").map(|v| v == "1").unwrap_or(false);
+    let tray_active = !disable_tray && config.open_browser && config.tray_mode;
+    if tray_active {
+        let tray_state = state.clone();
+        let pairing_url_fn: Arc<dyn Fn() -> String + Send + Sync> = Arc::new(move || {
+            let pin = current_pin(&tray_state);
+            let port = tray_state.config.port;
+            if let Ok(net) = tray_state.network.read() {
+                if let (Some(hp), Some(ref dns)) = (tray_state.https_port, tray_state.tailscale_dns.as_ref()) {
+                    if tray_state.tls_kind == "tailscale-letsencrypt" {
+                        return format!("https://{dns}:{hp}/?pin={pin}");
+                    }
+                }
+                if let Some(ip) = net.lan_ips.first() {
+                    return format!("http://{ip}:{port}/?pin={pin}");
+                }
+                if let Some(ts) = net.tailscale_ips.first() {
+                    return format!("http://{ts}:{port}/?pin={pin}");
+                }
+            }
+            format!("http://127.0.0.1:{port}/?pin={pin}")
+        });
+        let conn_state = state.clone();
+        let connected_summary_fn: Arc<dyn Fn() -> Option<String> + Send + Sync> = Arc::new(move || {
+            if !conn_state.session_active.load(Ordering::SeqCst) {
+                return None;
+            }
+            conn_state
+                .connected_client
+                .read()
+                .ok()
+                .and_then(|g| g.as_ref().map(|c| c.device.clone()))
+        });
+        tray::spawn_tray_icon(
+            host_url.clone(),
+            pairing_url_fn,
+            connected_summary_fn,
+            state.permissions.keep_awake.clone(),
+            state.autostart_enabled.clone(),
+            APP_VERSION,
+            shutdown_tx,
+        );
+    } else {
+        drop(shutdown_tx);
+    }
 
     if config.open_browser {
         let _ = std::process::Command::new("cmd")
@@ -1519,8 +3093,43 @@ async fn main() {
             .spawn();
     }
 
-    let _ = tokio::signal::ctrl_c().await;
+    tokio::select! {
+        _ = tokio::signal::ctrl_c() => {}
+        _ = &mut shutdown_rx, if tray_active => {}
+    }
+    restore_laptop_mute_if_needed(&state.audio_controls);
     for h in handles {
         h.abort();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_pin_rate_limiter() {
+        let tracker = Mutex::new(HashMap::new());
+        let ip: IpAddr = "203.0.113.10".parse().unwrap();
+        assert!(check_pin_rate_limit(&tracker, ip));
+        for _ in 0..PIN_MAX_FAILS {
+            record_pin_failure(&tracker, ip);
+        }
+        assert!(!check_pin_rate_limit(&tracker, ip));
+        let other: IpAddr = "203.0.113.11".parse().unwrap();
+        assert!(check_pin_rate_limit(&tracker, other));
+        clear_pin_failure(&tracker, ip);
+        assert!(check_pin_rate_limit(&tracker, ip));
+    }
+
+    #[test]
+    fn test_sanitize_filename_blocks_traversal() {
+        assert_eq!(sanitize_filename("report.pdf").as_deref(), Some("report.pdf"));
+        assert_eq!(sanitize_filename("../evil.txt"), None);
+        assert_eq!(sanitize_filename("sub\\file.txt"), None);
+        assert_eq!(sanitize_filename("sub/file.txt"), None);
+        assert_eq!(sanitize_filename(".."), None);
+        assert_eq!(sanitize_filename("C:secret.txt"), None);
+        assert_eq!(sanitize_filename("  "), None);
     }
 }
