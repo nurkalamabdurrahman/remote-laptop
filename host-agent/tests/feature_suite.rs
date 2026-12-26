@@ -122,14 +122,18 @@ fn json_str_field(json: &str, key: &str) -> Option<String> {
     Some(rest[..end].to_owned())
 }
 
-fn shared_test_file_path() -> Option<PathBuf> {
+fn shared_test_file_path_for(name: &str) -> Option<PathBuf> {
     let profile = std::env::var("USERPROFILE").ok()?;
     Some(
         PathBuf::from(profile)
             .join("Downloads")
             .join("RemoteLaptop")
-            .join(TEST_FILE_NAME),
+            .join(name),
     )
+}
+
+fn shared_test_file_path() -> Option<PathBuf> {
+    shared_test_file_path_for(TEST_FILE_NAME)
 }
 
 struct ServerGuard {
@@ -475,17 +479,85 @@ fn test_all_app_features_end_to_end() {
 
     let dl = http_req(
         "GET",
-        &format!("/api/files/download?token={pin}&name={saved_name}"),
-        &[],
+        &format!("/api/files/download?name={saved_name}"),
+        &[("Cookie", &cookie_hdr)],
         &[],
     )
-    .expect("file download");
+    .expect("file download via cookie");
     assert_eq!(dl.status, 200);
     assert_eq!(
         dl.headers.get("content-length").map(String::as_str),
         Some("131072")
     );
     assert_eq!(dl.body, payload);
+    let cd = dl.headers.get("content-disposition").map(String::as_str).unwrap_or("");
+    assert!(cd.contains("filename*=UTF-8''"), "missing RFC 5987 filename*: {cd}");
+
+    // Duplicate filename upload must not overwrite the existing file
+    let up_dup = http_req(
+        "POST",
+        &format!("/api/files/upload?token={pin}&name={TEST_FILE_NAME}"),
+        &[("Content-Type", "application/octet-stream")],
+        b"second-copy",
+    )
+    .expect("duplicate file upload");
+    assert_eq!(up_dup.status, 200);
+    let dup_name = json_str_field(&up_dup.text(), "name").expect("dup file name");
+    assert_ne!(dup_name, saved_name, "duplicate upload must get a unique name");
+    if let Some(p) = shared_test_file_path_for(&dup_name) {
+        let _ = std::fs::remove_file(p);
+    }
+
+    // Download filename with spaces & UTF-8 via cookie (no token in query)
+    let utf8_name = "rl suite 日本語.txt";
+    let utf8_enc = "rl%20suite%20%E6%97%A5%E6%9C%AC%E8%AA%9E.txt";
+    let up_utf8 = http_req(
+        "POST",
+        &format!("/api/files/upload?token={pin}&name={utf8_enc}"),
+        &[("Content-Type", "application/octet-stream")],
+        b"utf8-ok",
+    )
+    .expect("utf8 file upload");
+    assert_eq!(up_utf8.status, 200);
+    let saved_utf8 = json_str_field(&up_utf8.text(), "name").expect("saved utf8 name");
+    let dl_utf8 = http_req(
+        "GET",
+        &format!("/api/files/download?name={utf8_enc}"),
+        &[("Cookie", &cookie_hdr)],
+        &[],
+    )
+    .expect("utf8 file download");
+    assert_eq!(dl_utf8.status, 200);
+    assert_eq!(dl_utf8.body, b"utf8-ok");
+    let cd_utf8 = dl_utf8
+        .headers
+        .get("content-disposition")
+        .map(String::as_str)
+        .unwrap_or("");
+    assert!(
+        cd_utf8.contains("filename*=UTF-8''rl%20suite%20%E6%97%A5%E6%9C%AC%E8%AA%9E.txt"),
+        "unexpected Content-Disposition: {cd_utf8}"
+    );
+    if let Some(p) = shared_test_file_path_for(&saved_utf8) {
+        let _ = std::fs::remove_file(p);
+    }
+    if saved_utf8 != utf8_name {
+        if let Some(p) = shared_test_file_path_for(utf8_name) {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+
+    assert_eq!(
+        http_req(
+            "GET",
+            &format!("/api/files/download?token={pin}&name=bad;name.txt"),
+            &[],
+            &[]
+        )
+        .unwrap()
+        .status,
+        400
+    );
 
     assert_eq!(
         http_req(
@@ -512,5 +584,79 @@ fn test_all_app_features_end_to_end() {
     if let Some(p) = shared_test_file_path() {
         let _ = std::fs::remove_file(p);
     }
-    println!("[PASS] 7/7 Streaming File Drop (128 KB exact match + traversal block)");
+    println!("[PASS] 7/7 Streaming File Drop (128 KB, cookie auth, dedup, UTF-8 RFC 5987, traversal block)");
+}
+
+#[test]
+fn test_ws_input_and_audio_rate_limit() {
+    const RL_PORT: u16 = 18092;
+    let bin = env!("CARGO_BIN_EXE_remote-laptop");
+    let child = Command::new(bin)
+        .env("PORT", RL_PORT.to_string())
+        .env("NO_OPEN_BROWSER", "1")
+        .env("NO_TRAY", "1")
+        .env("NO_SINGLE_INSTANCE", "1")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn rate-limit test server");
+
+    struct KillGuard(Child);
+    impl Drop for KillGuard {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    let _guard = KillGuard(child);
+
+    let ws_get = |path: &str| -> Result<u16, String> {
+        let addr = format!("127.0.0.1:{RL_PORT}");
+        let mut s = TcpStream::connect_timeout(&addr.parse().unwrap(), Duration::from_secs(2))
+            .map_err(|e| e.to_string())?;
+        let _ = s.set_read_timeout(Some(Duration::from_secs(5)));
+        let req = format!(
+            "GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{RL_PORT}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"
+        );
+        s.write_all(req.as_bytes()).map_err(|e| e.to_string())?;
+        s.flush().map_err(|e| e.to_string())?;
+        let mut buf = [0u8; 512];
+        let n = s.read(&mut buf).map_err(|e| e.to_string())?;
+        let head = String::from_utf8_lossy(&buf[..n]);
+        let code = head
+            .lines()
+            .next()
+            .unwrap_or("")
+            .split_whitespace()
+            .nth(1)
+            .and_then(|c| c.parse().ok())
+            .unwrap_or(0);
+        Ok(code)
+    };
+
+    let start = Instant::now();
+    loop {
+        if let Ok(401) = ws_get("/ws-input?token=000000") {
+            break;
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(10),
+            "rate-limit test server did not become ready on port {RL_PORT}"
+        );
+        std::thread::sleep(Duration::from_millis(250));
+    }
+
+    // First failed attempt already recorded above (1/8); alternate /ws-input and /ws-audio
+    for i in 1..8 {
+        let path = if i % 2 == 0 {
+            "/ws-input?token=000000"
+        } else {
+            "/ws-audio?token=000000"
+        };
+        assert_eq!(ws_get(path).unwrap(), 401, "attempt {}/8 should be 401", i + 1);
+    }
+
+    // After 8 failures, both endpoints must reject with 429 Too Many Requests
+    assert_eq!(ws_get("/ws-input?token=000000").unwrap(), 429);
+    assert_eq!(ws_get("/ws-audio?token=000000").unwrap(), 429);
 }

@@ -535,7 +535,8 @@ async fn host_info_handler(
         if let Ok(mut guard) = state.network.write() {
             *guard = net.clone();
         }
-        let fw = tokio::task::spawn_blocking(check_firewall_rule_exists)
+        let port = state.config.port;
+        let fw = tokio::task::spawn_blocking(move || check_firewall_rule_exists(port))
             .await
             .unwrap_or(false);
         let ts = tokio::task::spawn_blocking(check_tailscale_installed)
@@ -902,10 +903,18 @@ async fn firewall_handler(
     };
 
     let port = state.config.port;
-    let res = tokio::task::spawn_blocking(move || configure_firewall(enable, port))
-        .await
-        .unwrap_or_else(|e| Err(format!("Task error: {e}")));
-    let fw_ready = check_firewall_rule_exists();
+    let (res, fw_ready) = tokio::task::spawn_blocking(move || {
+        let res = configure_firewall(enable, port);
+        let fw_ready = check_firewall_rule_exists(port);
+        (res, fw_ready)
+    })
+    .await
+    .unwrap_or_else(|e| {
+        (
+            Err(format!("Task error: {e}")),
+            state.firewall_ready.load(Ordering::Relaxed),
+        )
+    });
     state.firewall_ready.store(fw_ready, Ordering::Relaxed);
 
     match res {
@@ -984,7 +993,7 @@ fn sanitize_filename(raw: &str) -> Option<String> {
     if trimmed.contains('/') || trimmed.contains('\\') || trimmed.contains("..") {
         return None;
     }
-    let invalid = [':', '*', '?', '"', '<', '>', '|'];
+    let invalid = [':', '*', '?', '"', '<', '>', '|', ';'];
     if trimmed
         .chars()
         .any(|c| c.is_control() || invalid.contains(&c))
@@ -992,6 +1001,29 @@ fn sanitize_filename(raw: &str) -> Option<String> {
         return None;
     }
     Some(trimmed.to_owned())
+}
+
+fn build_content_disposition(filename: &str) -> String {
+    let ascii_fallback: String = filename
+        .chars()
+        .map(|c| {
+            if c.is_ascii() && !c.is_control() && c != '"' && c != ';' && c != '\\' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let mut encoded = String::with_capacity(filename.len() * 2);
+    for b in filename.as_bytes() {
+        let is_unreserved = b.is_ascii_alphanumeric() || matches!(*b, b'-' | b'.' | b'_' | b'~');
+        if is_unreserved {
+            encoded.push(*b as char);
+        } else {
+            encoded.push_str(&format!("%{b:02X}"));
+        }
+    }
+    format!("attachment; filename=\"{ascii_fallback}\"; filename*=UTF-8''{encoded}")
 }
 
 const MAX_UPLOAD_BYTES: usize = 100 * 1024 * 1024;
@@ -1201,30 +1233,50 @@ async fn files_upload_handler(
         if let Some(mut f) = file_opt {
             f.flush().map_err(|e| e.to_string())?;
         }
-        let mut target = dir.join(&clean_name);
-        let mut final_name = clean_name.clone();
-        if target.exists() {
-            let p = std::path::Path::new(&clean_name);
-            let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or(&clean_name);
-            let ext = p.extension().and_then(|e| e.to_str());
-            for n in 1..1000u32 {
-                let candidate = match ext {
+        let p = std::path::Path::new(&clean_name);
+        let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or(&clean_name);
+        let ext = p.extension().and_then(|e| e.to_str());
+        let mut saved_name: Option<String> = None;
+        for n in 0..1000u32 {
+            let candidate = if n == 0 {
+                clean_name.clone()
+            } else {
+                match ext {
                     Some(e) if !e.is_empty() => format!("{stem}-{n}.{e}"),
                     _ => format!("{stem}-{n}"),
-                };
-                let cand_path = dir.join(&candidate);
-                if !cand_path.exists() {
-                    target = cand_path;
-                    final_name = candidate;
+                }
+            };
+            let cand_path = dir.join(&candidate);
+            match std::fs::hard_link(&part_path, &cand_path) {
+                Ok(()) => {
+                    let _ = std::fs::remove_file(&part_path);
+                    saved_name = Some(candidate);
                     break;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(_) => {
+                    if !cand_path.exists() {
+                        match std::fs::rename(&part_path, &cand_path) {
+                            Ok(()) => {
+                                saved_name = Some(candidate);
+                                break;
+                            }
+                            Err(err) => {
+                                let _ = std::fs::remove_file(&part_path);
+                                return Err(err.to_string());
+                            }
+                        }
+                    }
                 }
             }
         }
-        if let Err(err) = std::fs::rename(&part_path, &target) {
-            let _ = std::fs::remove_file(&part_path);
-            return Err(err.to_string());
+        match saved_name {
+            Some(name) => Ok::<String, String>(name),
+            None => {
+                let _ = std::fs::remove_file(&part_path);
+                Err("Tidak dapat menentukan nama file unik".to_owned())
+            }
         }
-        Ok::<String, String>(final_name)
     })
     .await
     .unwrap_or_else(|e| Err(e.to_string()));
@@ -1325,7 +1377,7 @@ async fn files_download_handler(
                 .header(header::CONTENT_LENGTH, file_len.to_string())
                 .header(
                     header::CONTENT_DISPOSITION,
-                    format!("attachment; filename=\"{dl_name}\""),
+                    build_content_disposition(&dl_name),
                 )
                 .body(Body::from_stream(stream))
                 .unwrap()
@@ -1987,15 +2039,25 @@ async fn rtc_offer_handler(
 }
 
 async fn input_ws_handler(
+    Extension(PeerIp(peer_ip)): Extension<PeerIp>,
     headers: HeaderMap,
     ws: WebSocketUpgrade,
     Query(params): Query<HashMap<String, String>>,
     State(state): State<AppState>,
 ) -> Response {
+    if !check_pin_rate_limit(&state.pin_fail_tracker, peer_ip) {
+        return (
+            StatusCode::TOO_MANY_REQUESTS,
+            "Too many failed PIN attempts. Wait 60s.",
+        )
+            .into_response();
+    }
     let secret = extract_secret(&headers, &params);
     if verify_secret_or_trusted(&state, &secret).is_none() {
+        record_pin_failure(&state.pin_fail_tracker, peer_ip);
         return (StatusCode::UNAUTHORIZED, "Unauthorized: invalid PIN/token").into_response();
     }
+    clear_pin_failure(&state.pin_fail_tracker, peer_ip);
     ws.on_upgrade(move |socket| handle_input_socket(socket, state))
 }
 
@@ -2192,15 +2254,25 @@ impl Drop for AudioWsGuard {
 }
 
 async fn audio_ws_handler(
+    Extension(PeerIp(peer_ip)): Extension<PeerIp>,
     headers: HeaderMap,
     ws: WebSocketUpgrade,
     Query(params): Query<HashMap<String, String>>,
     State(state): State<AppState>,
 ) -> Response {
+    if !check_pin_rate_limit(&state.pin_fail_tracker, peer_ip) {
+        return (
+            StatusCode::TOO_MANY_REQUESTS,
+            "Too many failed PIN attempts. Wait 60s.",
+        )
+            .into_response();
+    }
     let secret = extract_secret(&headers, &params);
     if verify_secret_or_trusted(&state, &secret).is_none() {
+        record_pin_failure(&state.pin_fail_tracker, peer_ip);
         return (StatusCode::UNAUTHORIZED, "Unauthorized: invalid PIN/token").into_response();
     }
+    clear_pin_failure(&state.pin_fail_tracker, peer_ip);
     ws.on_upgrade(move |socket| handle_audio_socket(socket, state))
 }
 
@@ -2792,7 +2864,7 @@ async fn main() {
         }
     };
     let autostart_enabled = Arc::new(AtomicBool::new(tray::check_autostart_enabled()));
-    let firewall_ready = Arc::new(AtomicBool::new(check_firewall_rule_exists()));
+    let firewall_ready = Arc::new(AtomicBool::new(check_firewall_rule_exists(config.port)));
     let tailscale_installed = Arc::new(AtomicBool::new(check_tailscale_installed()));
     let controls = StreamControls::new(config.default_quality, config.max_fps);
     let permissions = Permissions {
@@ -3125,11 +3197,36 @@ mod tests {
     #[test]
     fn test_sanitize_filename_blocks_traversal() {
         assert_eq!(sanitize_filename("report.pdf").as_deref(), Some("report.pdf"));
+        assert_eq!(
+            sanitize_filename("Laporan (Final) 2026.pdf").as_deref(),
+            Some("Laporan (Final) 2026.pdf")
+        );
+        assert_eq!(
+            sanitize_filename("foto_日本語.png").as_deref(),
+            Some("foto_日本語.png")
+        );
         assert_eq!(sanitize_filename("../evil.txt"), None);
         assert_eq!(sanitize_filename("sub\\file.txt"), None);
         assert_eq!(sanitize_filename("sub/file.txt"), None);
+        assert_eq!(sanitize_filename("bad;name.txt"), None);
         assert_eq!(sanitize_filename(".."), None);
         assert_eq!(sanitize_filename("C:secret.txt"), None);
         assert_eq!(sanitize_filename("  "), None);
+    }
+
+    #[test]
+    fn test_build_content_disposition_rfc5987() {
+        let simple = build_content_disposition("report.pdf");
+        assert_eq!(
+            simple,
+            "attachment; filename=\"report.pdf\"; filename*=UTF-8''report.pdf"
+        );
+        let spaced = build_content_disposition("Laporan (Final) 2026.pdf");
+        assert!(spaced.starts_with("attachment; filename=\"Laporan (Final) 2026.pdf\"; "));
+        assert!(spaced.contains("filename*=UTF-8''Laporan%20%28Final%29%202026.pdf"));
+
+        let utf8 = build_content_disposition("foto_日本語.png");
+        assert!(utf8.starts_with("attachment; filename=\"foto____.png\"; "));
+        assert!(utf8.contains("filename*=UTF-8''foto_%E6%97%A5%E6%9C%AC%E8%AA%9E.png"));
     }
 }

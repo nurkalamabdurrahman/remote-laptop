@@ -21,7 +21,7 @@ import { RtcRemoteClient, type SmoothMode } from './rtcClient';
 import { TouchpadController } from './touchpad';
 import { WebGLVideoRenderer, type SharpnessMode } from './webglRenderer';
 
-const APP_VERSION = '1.6.1';
+const APP_VERSION = '1.6.2';
 const TOKEN_KEY = 'remote_laptop_rust_token_v1';
 const DEVICE_ID_KEY = 'remote_laptop_device_id_v1';
 const THEME_KEY = 'remote_laptop_theme_v1';
@@ -987,7 +987,7 @@ function bootRemote(secret: string): void {
         const dlBtn = document.createElement('a');
         dlBtn.className = 'btn btn-xs';
         dlBtn.textContent = 'Unduh';
-        dlBtn.href = `/api/files/download?token=${encodeURIComponent(activeSecret)}&name=${encodeURIComponent(item.name)}`;
+        dlBtn.href = `/api/files/download?name=${encodeURIComponent(item.name)}`;
         dlBtn.setAttribute('download', item.name);
 
         row.appendChild(info);
@@ -1580,6 +1580,13 @@ function bootRemote(secret: string): void {
     if (ev.persisted || !isConnecting) reconnectImmediately();
   };
 
+  const resetDragLock = () => {
+    if (!dragLocked) return;
+    dragLocked = false;
+    btnDrag.classList.remove('btn-active');
+    btnDrag.textContent = 'Tahan';
+  };
+
   let netProbeInFlight = false;
   const forceSeamlessReconnect = () => {
     if (loggedOut || document.hidden) return;
@@ -1587,6 +1594,7 @@ function bootRemote(secret: string): void {
       clearInterval(pingTimer);
       pingTimer = null;
     }
+    resetDragLock();
     health.reset(netConn?.type ?? '');
     const oldRtc = rtcClient;
     rtcClient = null;
@@ -1595,6 +1603,15 @@ function bootRemote(secret: string): void {
     ws = null;
     try {
       oldWs?.close();
+    } catch {}
+    const oldInput = inputWs;
+    inputWs = null;
+    if (inputReconnectTimer) {
+      clearTimeout(inputReconnectTimer);
+      inputReconnectTimer = null;
+    }
+    try {
+      oldInput?.close();
     } catch {}
     isConnecting = false;
     reconnectDelayMs = 300;
@@ -1827,7 +1844,7 @@ function bootRemote(secret: string): void {
       if (res.ok) {
         try {
           const data = (await res.json()) as { token?: string; device_id?: string };
-          if (data.device_id && /^[a-zA-Z0-9_-]{8,32}$/.test(data.device_id)) {
+          if (data.device_id && /^[a-zA-Z0-9_-]{8,64}$/.test(data.device_id)) {
             try {
               localStorage.setItem(DEVICE_ID_KEY, data.device_id);
             } catch {}
@@ -1908,13 +1925,15 @@ function bootRemote(secret: string): void {
           if (!(ev.data instanceof ArrayBuffer)) return;
           const pkt = decodeHostPacket(ev.data);
           if (!pkt) return;
+          health.markActivity(performance.now());
           if (pkt.type === 'cursor') {
             renderer.updateCursor(pkt.x, pkt.y);
           } else if (pkt.type === 'cursor_shape') {
             renderer.setCursorShape(pkt.width, pkt.height, pkt.hotX, pkt.hotY, pkt.rgba);
           } else if (pkt.type === 'pong') {
-            const nowMs = Math.floor(performance.now()) >>> 0;
-            lastRttMs = Math.max(1, (nowMs - pkt.tsMs) >>> 0);
+            const nowMs = performance.now();
+            health.markPong(nowMs);
+            lastRttMs = Math.max(1, ((Math.floor(nowMs) >>> 0) - pkt.tsMs) >>> 0);
             pad.setMinMoveInterval(lastRttMs > 45 ? 16 : 10);
             updateTelemetryText();
           }
@@ -1942,7 +1961,7 @@ function bootRemote(secret: string): void {
         isConnecting = false;
         reconnectDelayMs = 1000;
         reqId = '';
-        health.markConnected(performance.now(), videoEl.currentTime || 0);
+        health.markConnected(performance.now(), -1);
         setStatus('live', 'Live (WS)');
         if (!hasRenderedFrame) {
           screenBadge.style.display = 'block';
@@ -1972,7 +1991,7 @@ function bootRemote(secret: string): void {
         pingTimer = window.setInterval(() => {
           const verdict = health.evaluateTick(
             performance.now(),
-            videoEl.currentTime || 0,
+            -1,
             document.hidden,
             isVideoPaused()
           );
@@ -2102,11 +2121,7 @@ function bootRemote(secret: string): void {
           clearInterval(pingTimer);
           pingTimer = null;
         }
-        if (dragLocked) {
-          dragLocked = false;
-          btnDrag.classList.remove('btn-active');
-          btnDrag.textContent = 'Tahan';
-        }
+        resetDragLock();
         if (loggedOut) return;
         setStatus('off', 'Terputus');
         if (!document.hidden) scheduleReconnect();
@@ -2247,6 +2262,7 @@ function bootRemote(secret: string): void {
           clearInterval(pingTimer);
           pingTimer = null;
         }
+        resetDragLock();
         isConnecting = false;
         if (loggedOut) return;
         setStatus('off', 'Terputus');

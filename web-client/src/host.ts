@@ -94,7 +94,7 @@ export function bootHostConsole(app: HTMLElement): void {
       <div class="gate-frame">
         <header class="gate-header">
           <div style="display: flex; align-items: center; gap: 10px; flex-wrap: wrap;">
-            <div class="mono gate-title" id="gate-title">REMOTE.LAPTOP · v1.6.1</div>
+            <div class="mono gate-title" id="gate-title">REMOTE.LAPTOP · v1.6.2</div>
             <span class="pill" id="host-summary-pill">Siap dihubungkan</span>
           </div>
           <button class="btn gate-rotate-btn" id="btn-rotate" type="button">↻ Ganti PIN</button>
@@ -560,11 +560,29 @@ export function bootHostConsole(app: HTMLElement): void {
 
   btnCopy.addEventListener('click', async () => {
     if (!currentCopyUrl) return;
+    let copied = false;
     try {
-      await navigator.clipboard.writeText(currentCopyUrl);
-      btnCopy.textContent = 'Tersalin!';
-      setTimeout(() => (btnCopy.textContent = 'Salin URL'), 1200);
+      if (navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(currentCopyUrl);
+        copied = true;
+      }
     } catch {}
+    if (!copied) {
+      try {
+        const ta = document.createElement('textarea');
+        ta.value = currentCopyUrl;
+        ta.setAttribute('readonly', '');
+        ta.style.position = 'fixed';
+        ta.style.left = '-9999px';
+        ta.style.top = '-9999px';
+        document.body.appendChild(ta);
+        ta.select();
+        copied = document.execCommand('copy');
+        document.body.removeChild(ta);
+      } catch {}
+    }
+    btnCopy.textContent = copied ? 'Tersalin!' : 'Gagal salin';
+    setTimeout(() => (btnCopy.textContent = 'Salin URL'), 1200);
   });
 
   document.getElementById('btn-open-client')?.addEventListener('click', () => {

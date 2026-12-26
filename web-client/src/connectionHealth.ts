@@ -62,7 +62,7 @@ export class ConnectionHealthMonitor {
       return 'ok';
     }
 
-    if (!videoPaused && videoTime > this.lastVideoTime + 0.001) {
+    if (!videoPaused && videoTime >= 0 && videoTime > this.lastVideoTime + 0.001) {
       this.lastVideoTime = videoTime;
       this.markActivity(now);
       this.videoStallSince = 0;
@@ -73,7 +73,7 @@ export class ConnectionHealthMonitor {
       return 'reconnect';
     }
 
-    if (!videoPaused && this.lastVideoTime >= 0) {
+    if (!videoPaused && videoTime >= 0 && this.lastVideoTime >= 0) {
       if (videoTime <= this.lastVideoTime + 0.001) {
         if (this.videoStallSince === 0) {
           this.videoStallSince = now;

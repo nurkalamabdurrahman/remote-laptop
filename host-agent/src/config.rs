@@ -173,14 +173,20 @@ pub fn generate_pin_6() -> String {
     format!("{n:06}")
 }
 
-pub fn check_firewall_rule_exists() -> bool {
-    let has_port_allow = std::process::Command::new("netsh")
-        .args(["advfirewall", "firewall", "show", "rule", "name=RemoteLaptop-8080"])
+fn has_firewall_rule(name: &str) -> bool {
+    let arg = format!("name={name}");
+    std::process::Command::new("netsh")
+        .args(["advfirewall", "firewall", "show", "rule", &arg])
         .creation_flags(CREATE_NO_WINDOW)
         .output()
         .map(|o| o.status.success())
-        .unwrap_or(false);
-    if !has_port_allow {
+        .unwrap_or(false)
+}
+
+pub fn check_firewall_rule_exists(port: u16) -> bool {
+    let udp_port = port.saturating_add(1);
+    let udp_rule = format!("RemoteLaptop-UDP-{udp_port}");
+    if !has_firewall_rule("RemoteLaptop-8080") || !has_firewall_rule(&udp_rule) {
         return false;
     }
 
@@ -307,7 +313,7 @@ pub fn configure_firewall(enable: bool, port: u16) -> Result<String, String> {
         let _ = run_netsh(&["advfirewall", "firewall", "delete", "rule", "name=RemoteLaptop-UDP-8081"]);
         let _ = run_netsh(&["advfirewall", "firewall", "delete", "rule", &format!("name={udp_rule}")]);
         let _ = run_netsh(&["advfirewall", "firewall", "delete", "rule", "name=RemoteLaptop-App"]);
-        if check_firewall_rule_exists() {
+        if has_firewall_rule("RemoteLaptop-8080") || has_firewall_rule(&udp_rule) {
             return Err(
                 "Gagal menutup Firewall (butuh izin Administrator — jalankan via start-remote.bat)".to_owned(),
             );

@@ -74,3 +74,16 @@ test('ignores Wi-Fi signal fluctuations and only reconnects after 2 dead probes 
   assert.equal(m.recordNetProbeResult(true, 9000), false);
   assert.equal(m.consecutiveProbeFails, 0);
 });
+
+test('WS canvas/JPEG mode (videoTime = -1) never spams request_keyframe while still reconnecting on 18s silence', () => {
+  const m = new ConnectionHealthMonitor('wifi');
+  m.markConnected(1000, -1);
+  // 20 seconds of live control activity with no <video> element advancement
+  for (let t = 3500; t <= 23_500; t += 2500) {
+    m.markActivity(t - 500);
+    assert.equal(m.evaluateTick(t, -1, false, false), 'ok');
+  }
+  // Once control goes completely silent for >=18s after lastActivityAt (23_000), reconnect triggers
+  assert.equal(m.evaluateTick(40_999, -1, false, false), 'ok');
+  assert.equal(m.evaluateTick(41_000, -1, false, false), 'reconnect');
+});
