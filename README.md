@@ -1,0 +1,68 @@
+# REMOTE.LAPTOP (v1.6.2)
+
+Aplikasi kendali jarak jauh laptop Windows dari browser HP tanpa perlu instal aplikasi mobile. Dikemas sebagai satu binary Rust ringan (`~6.1 MB`) dengan antarmuka web TypeScript tertanam (`rust-embed`).
+
+---
+
+## Fitur Utama
+
+- **Video Low-Latency:** Zero-copy DXGI + Media Foundation H.264 melalui WebRTC (`str0m`) dengan fallback WebSocket otomatis, 4 preset kualitas (`Ultra Eco`, `Hemat`, `Normal`, `HD`), dan filter ketajaman WebGL2.
+- **Audio 2-Arah & Background Play:** Streaming suara laptop (WASAPI Loopback → Opus 48 kHz) ke browser HP, pilihan perangkat output speaker laptop, serta opsi bisukan speaker laptop.
+- **Kontrol Lengkap:** Mode `Split` (layar + trackpad), `Pad` (trackpad penuh hemat data), dan `Layar Penuh` (Direct Touch ala HP atau kursor, pinch-to-zoom & pan, tombol shortcut media/tab).
+- **Produktivitas:** Keyboard virtual (dukungan Gboard & tombol modifikasi `Ctrl`/`Alt`/`Win`), Clipboard 2 arah, dan **File Drop** streaming hingga 100 MB (`%USERPROFILE%\Downloads\RemoteLaptop`).
+- **Jaringan & Keamanan:** Pure LAN/Hotspot lokal (TCP `8080`/`8443` + UDP `8081`) + akses internet via Tailscale VPN, PIN 6 digit persisten, kunci sesi tunggal (1 HP aktif), persetujuan Auto/Manual Gate, kontrol hak akses per-fitur, dan rate-limit brute-force PIN.
+
+---
+
+## Cara Pakai (Quick Start)
+
+1. **Jalankan di Laptop**
+   - Klik dua kali `start-remote.bat`, lalu klik **Yes** pada UAC (mengizinkan Firewall LAN & menjalankan agen di System Tray).
+   - **Host Console** akan terbuka otomatis di `http://127.0.0.1:8080/host`.
+
+2. **Hubungkan dari HP**
+   - **Wi-Fi / Hotspot Lokal (LAN):** Pastikan HP dan laptop di jaringan yang sama → pilih tab **Wi-Fi Lokal (LAN)** di Host Console → scan **QR Code** (atau buka URL & masukkan PIN 6 digit).
+   - **Beda Jaringan / Internet (Tailscale):** Aktifkan **Tailscale** di laptop (bisa langsung dari panel Host Console) dan di HP → pilih tab **Internet (Tailscale)** → scan **QR Code** atau buka tautan.
+
+3. **Operasikan dari Browser HP**
+   - **Mode Tampilan:** Pilih `Split`, `Pad`, atau `Layar Penuh` (putar lanskap / tekan Layar Penuh untuk kontrol sentuh langsung).
+   - **Kualitas & Suara:** Atur preset kualitas (`Ultra Eco` / `Hemat` / `Normal` / `HD`) di menu **Pengaturan**, dan arahkan suara ke HP lewat tombol **Suara**.
+   - **Keyboard, Clipboard & File Drop:** Gunakan bilah bawah / menu cepat untuk mengetik, menyalin teks 2 arah, atau mengirim/mengunduh file.
+
+4. **Menutup Aplikasi**
+   - Klik kanan ikon **REMOTE.LAPTOP** di **System Tray** Windows → **Keluar**.
+   - Opsional: aktifkan **Auto-Start** di Host Console agar server berjalan otomatis saat login Windows.
+
+---
+
+## Struktur Proyek
+
+| Path | Deskripsi |
+| --- | --- |
+| `host-agent/` | Server Rust (DXGI, H.264 MFT, WASAPI/Opus, WebRTC `str0m`, Axum, System Tray) |
+| `web-client/` | Antarmuka web TypeScript + Vite (tertanam ke `host-agent/dist/`) |
+| `start-remote.bat` | Launcher Host Server + setup Firewall LAN |
+| `build-release.bat` | Script build frontend & binary rilis Rust |
+| `tests/run-all-tests.ps1` | Rangkaian pengujian otomatis lengkap (TS + Rust unit + integrasi end-to-end) |
+
+---
+
+## Build & Pengujian (Developer)
+
+Prasyarat: **Node.js 20+** dan **Rust toolchain** (target Windows).
+
+```powershell
+# Build frontend & binary rilis
+.\build-release.bat
+
+# Jalankan semua rangkaian pengujian
+powershell -ExecutionPolicy Bypass -File tests\run-all-tests.ps1
+```
+
+---
+
+## Troubleshooting Singkat
+
+- **HP tidak bisa membuka alamat LAN:** Pastikan `start-remote.bat` dijalankan dengan izin Administrator (**Yes** pada UAC) dan kedua perangkat berada di jaringan Wi-Fi/Hotspot yang sama. Periksa status Firewall di Host Console.
+- **Video patah-patah di LAN:** Pastikan port **UDP 8081** terbuka di Windows Firewall agar koneksi memakai **WebRTC** (bukan mode cadangan WebSocket).
+- **Suara tidak keluar di HP:** Ketuk layar sekali setelah mengaktifkan audio untuk membuka kebijakan autoplay browser mobile.
