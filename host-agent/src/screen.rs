@@ -17,7 +17,8 @@ use windows::Win32::Graphics::Direct3D11::{
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Dxgi::{
     IDXGIDevice, IDXGIOutput1, IDXGIOutputDuplication, IDXGIResource, DXGI_ERROR_ACCESS_LOST,
-    DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO, DXGI_OUTDUPL_POINTER_SHAPE_INFO,
+    DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO, DXGI_OUTDUPL_MOVE_RECT,
+    DXGI_OUTDUPL_POINTER_SHAPE_INFO,
     DXGI_OUTDUPL_POINTER_SHAPE_TYPE_COLOR, DXGI_OUTDUPL_POINTER_SHAPE_TYPE_MASKED_COLOR,
     DXGI_OUTDUPL_POINTER_SHAPE_TYPE_MONOCHROME,
 };
@@ -478,7 +479,25 @@ impl DxgiCapturer {
             let mut dirty_area_pct: u8 = if need_keyframe { 100 } else { 50 };
             let mut dirty_bbox: Option<(u32, u32, u32, u32)> = None;
             if !need_keyframe && frame_info.TotalMetadataBufferSize > 0 {
-                let mut rects = [RECT::default(); 16];
+                let mut move_rects = [DXGI_OUTDUPL_MOVE_RECT::default(); 16];
+                let mut move_req_bytes: u32 = 0;
+                let move_buf_bytes = (move_rects.len() * size_of::<DXGI_OUTDUPL_MOVE_RECT>()) as u32;
+                let move_count = if self
+                    .duplication
+                    .GetFrameMoveRects(
+                        move_buf_bytes,
+                        move_rects.as_mut_ptr(),
+                        &mut move_req_bytes,
+                    )
+                    .is_ok()
+                {
+                    ((move_req_bytes as usize) / size_of::<DXGI_OUTDUPL_MOVE_RECT>())
+                        .min(move_rects.len())
+                } else {
+                    1
+                };
+
+                let mut rects = [RECT::default(); 32];
                 let mut req_bytes: u32 = 0;
                 let buf_bytes = (rects.len() * size_of::<RECT>()) as u32;
                 if self
@@ -487,29 +506,16 @@ impl DxgiCapturer {
                     .is_ok()
                 {
                     let count = ((req_bytes as usize) / size_of::<RECT>()).min(rects.len());
-                    if count > 0 {
-                        let mut area: u64 = 0;
-                        let mut min_x = w;
-                        let mut min_y = h;
-                        let mut max_x = 0u32;
-                        let mut max_y = 0u32;
-                        for r in &rects[..count] {
-                            let lx = r.left.max(0) as u32;
-                            let ty = r.top.max(0) as u32;
-                            let rx = (r.right.max(0) as u32).min(w);
-                            let by = (r.bottom.max(0) as u32).min(h);
-                            if rx > lx && by > ty {
-                                area += (rx - lx) as u64 * (by - ty) as u64;
-                                min_x = min_x.min(lx);
-                                min_y = min_y.min(ty);
-                                max_x = max_x.max(rx);
-                                max_y = max_y.max(by);
-                            }
+                    match summarize_dxgi_dirty_rects(&rects[..count], move_count, w, h) {
+                        None => {
+                            // Zero pixel changes and zero move rects: skip GPU Blt + encode completely
+                            drop(tex);
+                            let _ = self.duplication.ReleaseFrame();
+                            return Ok(None);
                         }
-                        let full_area = (w as u64 * h as u64).max(1);
-                        dirty_area_pct = ((area * 100) / full_area).min(100) as u8;
-                        if max_x > min_x && max_y > min_y {
-                            dirty_bbox = Some((min_x, min_y, max_x - min_x, max_y - min_y));
+                        Some((pct, bbox)) => {
+                            dirty_area_pct = pct;
+                            dirty_bbox = bbox;
                         }
                     }
                 }
@@ -585,6 +591,24 @@ impl DxgiCapturer {
                 && prev_scaled.len() == total
                 && frame_info.TotalMetadataBufferSize > 0
             {
+                let mut move_rects = [DXGI_OUTDUPL_MOVE_RECT::default(); 16];
+                let mut move_req_bytes: u32 = 0;
+                let move_buf_bytes = (move_rects.len() * size_of::<DXGI_OUTDUPL_MOVE_RECT>()) as u32;
+                let move_count = if self
+                    .duplication
+                    .GetFrameMoveRects(
+                        move_buf_bytes,
+                        move_rects.as_mut_ptr(),
+                        &mut move_req_bytes,
+                    )
+                    .is_ok()
+                {
+                    ((move_req_bytes as usize) / size_of::<DXGI_OUTDUPL_MOVE_RECT>())
+                        .min(move_rects.len())
+                } else {
+                    1
+                };
+
                 let mut rects = [RECT::default(); 32];
                 let mut req_bytes: u32 = 0;
                 let buf_bytes = (rects.len() * size_of::<RECT>()) as u32;
@@ -595,6 +619,12 @@ impl DxgiCapturer {
                 {
                     let count =
                         ((req_bytes as usize) / size_of::<RECT>()).min(rects.len());
+                    if summarize_dxgi_dirty_rects(&rects[..count], move_count, src_w, src_h).is_none()
+                    {
+                        drop(tex);
+                        let _ = self.duplication.ReleaseFrame();
+                        return Ok(None);
+                    }
                     if count > 0 {
                         let mut area: u64 = 0;
                         let mut min_sy = src_h as i32;
@@ -831,6 +861,46 @@ fn capture_gdi_scaled_bgra(
             downscale_bgra_into(full_scratch, w, h, scale_pct, out_scaled, x_lut, lut_dims);
         Some((w, h, dst_w, dst_h))
     }
+}
+
+pub fn summarize_dxgi_dirty_rects(
+    rects: &[RECT],
+    move_count: usize,
+    w: u32,
+    h: u32,
+) -> Option<(u8, Option<(u32, u32, u32, u32)>)> {
+    let mut area: u64 = 0;
+    let mut min_x = w;
+    let mut min_y = h;
+    let mut max_x = 0u32;
+    let mut max_y = 0u32;
+    for r in rects {
+        let lx = r.left.max(0) as u32;
+        let ty = r.top.max(0) as u32;
+        let rx = (r.right.max(0) as u32).min(w);
+        let by = (r.bottom.max(0) as u32).min(h);
+        if rx > lx && by > ty {
+            area += (rx - lx) as u64 * (by - ty) as u64;
+            min_x = min_x.min(lx);
+            min_y = min_y.min(ty);
+            max_x = max_x.max(rx);
+            max_y = max_y.max(by);
+        }
+    }
+    if area == 0 {
+        if move_count == 0 {
+            return None;
+        }
+        return Some((25, None));
+    }
+    let full_area = (w as u64 * h as u64).max(1);
+    let pct = ((area * 100) / full_area).clamp(1, 100) as u8;
+    let bbox = if max_x > min_x && max_y > min_y {
+        Some((min_x, min_y, max_x - min_x, max_y - min_y))
+    } else {
+        None
+    };
+    Some((pct, bbox))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2863,5 +2933,36 @@ mod tests {
             compute_target_bitrate(4_500_000, 2_000_000, 1_000_000, 45),
             2_000_000
         );
+    }
+
+    #[test]
+    fn test_summarize_dxgi_dirty_rects_skip_and_bbox() {
+        assert_eq!(summarize_dxgi_dirty_rects(&[], 0, 1366, 768), None);
+        let empty_rect = RECT {
+            left: 100,
+            top: 100,
+            right: 100,
+            bottom: 200,
+        };
+        assert_eq!(summarize_dxgi_dirty_rects(&[empty_rect], 0, 1366, 768), None);
+        assert_eq!(
+            summarize_dxgi_dirty_rects(&[], 1, 1366, 768),
+            Some((25, None))
+        );
+        let r1 = RECT {
+            left: 10,
+            top: 20,
+            right: 110,
+            bottom: 120,
+        };
+        let r2 = RECT {
+            left: 100,
+            top: 50,
+            right: 200,
+            bottom: 150,
+        };
+        let res = summarize_dxgi_dirty_rects(&[r1, r2], 0, 1000, 1000).expect("dirty bbox");
+        assert_eq!(res.0, 2);
+        assert_eq!(res.1, Some((10, 20, 190, 130)));
     }
 }

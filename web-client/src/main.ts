@@ -21,7 +21,7 @@ import { RtcRemoteClient, type SmoothMode } from './rtcClient';
 import { TouchpadController } from './touchpad';
 import { WebGLVideoRenderer, type SharpnessMode } from './webglRenderer';
 
-const APP_VERSION = '1.6.2';
+const APP_VERSION = '1.7.0';
 const TOKEN_KEY = 'remote_laptop_rust_token_v1';
 const DEVICE_ID_KEY = 'remote_laptop_device_id_v1';
 const THEME_KEY = 'remote_laptop_theme_v1';
@@ -33,6 +33,7 @@ const HUD_KEY = 'remote_laptop_hud_v1';
 const DIRECT_TOUCH_KEY = 'remote_laptop_direct_touch_v1';
 const SHORTCUT_BAR_KEY = 'remote_laptop_shortcut_bar_v1';
 const SENS_KEY = 'remote_laptop_sens_v1';
+const LIP_SYNC_KEY = 'remote_laptop_lip_sync_v1';
 
 type LayoutMode = 'split' | 'screen' | 'pad';
 type QualityPreset = 'ultra' | 'eco' | 'norm' | 'hd';
@@ -249,6 +250,13 @@ function bootRemote(secret: string): void {
       if (saved === 'smooth' || saved === 'responsive') return saved;
     } catch {}
     return 'smooth';
+  })();
+  let lipSyncMs = (() => {
+    try {
+      const raw = Number(localStorage.getItem(LIP_SYNC_KEY));
+      if (Number.isFinite(raw)) return Math.max(-100, Math.min(100, Math.round(raw)));
+    } catch {}
+    return 0;
   })();
   let sharpnessMode: SharpnessMode = (() => {
     try {
@@ -523,6 +531,18 @@ function bootRemote(secret: string): void {
           </div>
 
           <div class="sheet-section">
+            <div class="sheet-label" style="display: flex; align-items: center; justify-content: space-between; gap: 8px;">
+              <span>Sinkronisasi Suara (Lip-Sync)</span>
+              <span style="display: inline-flex; align-items: center; gap: 6px;">
+                <span class="mono" id="aud-lipsync-label">${lipSyncMs === 0 ? '0 ms' : `${lipSyncMs > 0 ? '+' : ''}${lipSyncMs} ms`}</span>
+                <button class="btn btn-xs" id="btn-lipsync-reset" type="button">Reset</button>
+              </span>
+            </div>
+            <input type="range" id="aud-lipsync" min="-100" max="100" step="10" value="${lipSyncMs}" style="width: 100%;" />
+            <div class="sheet-desc">Geser ke kanan (+) untuk menunda suara, ke kiri (−) untuk menunda video.</div>
+          </div>
+
+          <div class="sheet-section">
             <div class="sheet-label">Pilih Speaker / Headset Laptop</div>
             <div class="audio-dev-list" id="audio-device-list">
               <div class="sheet-desc">Memuat daftar perangkat suara...</div>
@@ -632,6 +652,9 @@ function bootRemote(secret: string): void {
   const btnTheme = document.getElementById('btn-theme')!;
   const btnAudPhone = document.getElementById('btn-aud-phone')!;
   const btnAudMute = document.getElementById('btn-aud-mute')!;
+  const audLipSyncSlider = document.getElementById('aud-lipsync') as HTMLInputElement;
+  const audLipSyncLabel = document.getElementById('aud-lipsync-label')!;
+  const btnLipSyncReset = document.getElementById('btn-lipsync-reset')!;
   const audioDeviceList = document.getElementById('audio-device-list')!;
   const clipText = document.getElementById('clip-text') as HTMLTextAreaElement;
   const clipStatus = document.getElementById('clip-status')!;
@@ -1465,6 +1488,7 @@ function bootRemote(secret: string): void {
       } else {
         const ap = await ensureAudioPlayer();
         ap.setWanMode(isTailscaleHost(window.location.hostname) || lastRttMs > 45);
+        ap.setLipSyncOffsetMs(lipSyncMs);
         await ap.start();
         openAudioSocket();
       }
@@ -1506,6 +1530,30 @@ function bootRemote(secret: string): void {
     syncAudioButtons();
     void selectAudioTarget(audioEnabled ? 'phone' : '', nextMute);
     showToast(nextMute ? 'Speaker laptop dibisukan' : 'Speaker laptop diaktifkan');
+  });
+
+  const applyLipSync = (nextMs: number) => {
+    lipSyncMs = Math.max(-100, Math.min(100, Math.round(nextMs)));
+    audLipSyncSlider.value = String(lipSyncMs);
+    audLipSyncLabel.textContent =
+      lipSyncMs === 0
+        ? '0 ms (Normal)'
+        : lipSyncMs > 0
+          ? `+${lipSyncMs} ms (Tunda Suara)`
+          : `${lipSyncMs} ms (Tunda Video)`;
+    try {
+      localStorage.setItem(LIP_SYNC_KEY, String(lipSyncMs));
+    } catch {}
+    rtcClient?.setLipSyncMs(lipSyncMs);
+    audioPlayer?.setLipSyncOffsetMs(lipSyncMs);
+  };
+  applyLipSync(lipSyncMs);
+  audLipSyncSlider.addEventListener('input', () => {
+    applyLipSync(Number(audLipSyncSlider.value));
+  });
+  btnLipSyncReset.addEventListener('click', () => {
+    applyLipSync(0);
+    showToast('Lip-Sync direset ke 0 ms');
   });
 
   const onFullscreenChange = () => {
@@ -2138,6 +2186,7 @@ function bootRemote(secret: string): void {
       canvas,
       isWan: isTailscaleHost(window.location.hostname),
       smoothMode,
+      lipSyncMs,
       onAudioAutoplayBlocked: scheduleAudioAutoplayRecovery,
       onMediaPlay: () => {
         if (!audioEnabled && !loggedOut) void selectAudioTarget('phone', muteLaptop);

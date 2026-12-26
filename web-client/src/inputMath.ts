@@ -84,3 +84,24 @@ export function computeTextDiff(
     sendBackOnEmpty: false,
   };
 }
+
+export function computePlayoutTargetsMs(
+  smoothMode: 'smooth' | 'responsive',
+  isWan: boolean,
+  lipSyncMs: number
+): { videoMs: number; audioMs: number } {
+  const baseVideoMs =
+    smoothMode === 'smooth'
+      ? isWan
+        ? 55
+        : 35
+      : isWan
+        ? 25
+        : 15;
+  const baseAudioMs = isWan ? 40 : 20;
+  const offset = Math.max(-100, Math.min(100, Math.round(Number.isFinite(lipSyncMs) ? lipSyncMs : 0)));
+  if (offset >= 0) {
+    return { videoMs: baseVideoMs, audioMs: baseAudioMs + offset };
+  }
+  return { videoMs: baseVideoMs + Math.abs(offset), audioMs: Math.max(10, baseAudioMs) };
+}

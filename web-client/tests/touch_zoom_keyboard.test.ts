@@ -1,6 +1,11 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { clampPan, computeTextDiff, mapClientToDesktop } from '../src/inputMath.ts';
+import {
+  clampPan,
+  computePlayoutTargetsMs,
+  computeTextDiff,
+  mapClientToDesktop,
+} from '../src/inputMath.ts';
 
 test('clampPan keeps viewport inside screen bounds across zoom levels', () => {
   assert.deepEqual(clampPan(1, 200, -300, 400, 800), { panX: 0, panY: 0 });
@@ -50,4 +55,19 @@ test('computeTextDiff handles typing, sentinel backspace, and Gboard predictive 
     added: ' ☕',
     sendBackOnEmpty: false,
   });
+});
+
+test('computePlayoutTargetsMs handles LAN/WAN, smooth/responsive, and clamped Lip-Sync offsets', () => {
+  assert.deepEqual(computePlayoutTargetsMs('smooth', false, 0), { videoMs: 35, audioMs: 20 });
+  assert.deepEqual(computePlayoutTargetsMs('smooth', true, 0), { videoMs: 55, audioMs: 40 });
+  assert.deepEqual(computePlayoutTargetsMs('responsive', false, 0), { videoMs: 15, audioMs: 20 });
+  assert.deepEqual(computePlayoutTargetsMs('responsive', true, 0), { videoMs: 25, audioMs: 40 });
+
+  // Positive offset delays audio relative to video
+  assert.deepEqual(computePlayoutTargetsMs('smooth', false, 60), { videoMs: 35, audioMs: 80 });
+  // Negative offset delays video relative to audio
+  assert.deepEqual(computePlayoutTargetsMs('smooth', false, -50), { videoMs: 85, audioMs: 20 });
+  // Clamping to [-100, +100]
+  assert.deepEqual(computePlayoutTargetsMs('smooth', true, 999), { videoMs: 55, audioMs: 140 });
+  assert.deepEqual(computePlayoutTargetsMs('smooth', true, -999), { videoMs: 155, audioMs: 40 });
 });

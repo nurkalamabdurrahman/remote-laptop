@@ -282,6 +282,11 @@ fn drain_rtc_outputs(
                         .controls
                         .bwe_scale_pct
                         .store(next_scale, Ordering::Relaxed);
+                    let cur_loss = state.audio_controls.packet_loss_pct.load(Ordering::Relaxed);
+                    state
+                        .audio_controls
+                        .packet_loss_pct
+                        .store(cur_loss.saturating_add(4).min(20), Ordering::Relaxed);
                     state.controls.force_keyframe.store(true, Ordering::Relaxed);
                     state.controls.wake_capture.store(true, Ordering::Relaxed);
                 }
@@ -472,6 +477,10 @@ pub async fn start_rtc_session(
         state_task.controls.force_keyframe.store(true, Ordering::Relaxed);
         state_task.controls.has_client.store(true, Ordering::SeqCst);
         state_task.controls.wake_capture.store(true, Ordering::Relaxed);
+        state_task
+            .audio_controls
+            .packet_loss_pct
+            .store(if is_wan { 3 } else { 0 }, Ordering::Relaxed);
 
         let (udp_tx, mut udp_rx) = mpsc::channel::<(SocketAddr, SocketAddr, Vec<u8>)>(128);
         let mut recv_tasks = Vec::with_capacity(sockets.len());
@@ -1005,6 +1014,20 @@ pub async fn start_rtc_session(
                     let enc_us = state_task.controls.last_encode_us.load(Ordering::Relaxed).min(65535) as u16;
                     let br_kbps = state_task.controls.last_bitrate_kbps.load(Ordering::Relaxed);
                     let bwe_scale = state_task.controls.bwe_scale_pct.load(Ordering::Relaxed);
+                    let cur_loss = state_task.audio_controls.packet_loss_pct.load(Ordering::Relaxed);
+                    let next_loss = if bwe_scale >= 90 {
+                        cur_loss.saturating_sub(2)
+                    } else if bwe_scale < 80 {
+                        cur_loss.max(5)
+                    } else {
+                        cur_loss
+                    };
+                    if next_loss != cur_loss {
+                        state_task
+                            .audio_controls
+                            .packet_loss_pct
+                            .store(next_loss, Ordering::Relaxed);
+                    }
                     let pkt = encode_telemetry(
                         blt_us,
                         enc_us,

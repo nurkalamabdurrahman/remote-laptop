@@ -3,7 +3,7 @@ setlocal
 cd /d "%~dp0"
 
 echo ========================================================
-echo   PACKAGING REMOTE.LAPTOP v1.6.2 WINDOWS INSTALLER
+echo   PACKAGING REMOTE.LAPTOP v1.7.0 WINDOWS INSTALLER
 echo ========================================================
 
 if /I "%~1"=="--skip-build" (
@@ -47,5 +47,5 @@ if errorlevel 1 (
 )
 
 echo.
-echo [SELESAI] Installer tersedia di: dist\RemoteLaptop-Setup-1.6.2.exe
+echo [SELESAI] Installer tersedia di: dist\RemoteLaptop-Setup-1.7.0.exe
 endlocal

@@ -15,4 +15,5 @@ certs/
 release-*/
 *.pem
 *.key
+app.log
 .chrome-remote-profile/

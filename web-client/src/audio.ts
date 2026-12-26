@@ -180,6 +180,7 @@ export class AudioPlayer {
   private enabled = false;
   private starting = false;
   private basePrebuffer = 4320; // 180ms LAN default
+  private lipSyncMs = 0;
   private prebufferSamples = 4320;
   private resumeTarget = 2400;
   private hadUnderrun = false;
@@ -205,11 +206,30 @@ export class AudioPlayer {
     this.onMediaPause = opts?.onMediaPause;
   }
 
+  private syncPrebufferConfig(): void {
+    const effective = Math.min(
+      9600,
+      Math.max(2400, this.basePrebuffer + Math.round(this.lipSyncMs * 24))
+    );
+    this.prebufferSamples = Math.max(this.prebufferSamples, effective);
+    this.resumeTarget = Math.min(this.prebufferSamples, 2400);
+    this.workletNode?.port.postMessage({ type: 'config', prebuffer: effective });
+  }
+
   public setWanMode(isWan: boolean): void {
     this.basePrebuffer = isWan ? 6720 : 4320; // 280ms WAN / 180ms LAN
-    this.prebufferSamples = Math.max(this.prebufferSamples, this.basePrebuffer);
-    this.resumeTarget = Math.min(this.prebufferSamples, 2400);
-    this.workletNode?.port.postMessage({ type: 'config', prebuffer: this.basePrebuffer });
+    this.syncPrebufferConfig();
+  }
+
+  public setLipSyncOffsetMs(ms: number): void {
+    this.lipSyncMs = Math.max(-100, Math.min(100, Math.round(Number.isFinite(ms) ? ms : 0)));
+    const effective = Math.min(
+      9600,
+      Math.max(2400, this.basePrebuffer + Math.round(this.lipSyncMs * 24))
+    );
+    this.prebufferSamples = effective;
+    this.resumeTarget = Math.min(effective, 2400);
+    this.workletNode?.port.postMessage({ type: 'config', prebuffer: effective });
   }
 
   private bindMediaSession(): void {

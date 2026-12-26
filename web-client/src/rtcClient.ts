@@ -1,9 +1,12 @@
+import { computePlayoutTargetsMs } from './inputMath';
 import {
   decodeHostPacket,
   encodeAudioConfig,
   encodeRequestKeyframe,
   type HostPacket,
 } from './protocol';
+
+export { computePlayoutTargetsMs };
 
 export type SmoothMode = 'smooth' | 'responsive';
 
@@ -30,6 +33,7 @@ export interface RtcRemoteClientOptions {
   canvas: HTMLCanvasElement;
   isWan?: boolean;
   smoothMode?: SmoothMode;
+  lipSyncMs?: number;
   onConnected: (desktopW: number, desktopH: number) => void;
   onAudioTrack?: () => void;
   onAudioAutoplayBlocked?: () => void;
@@ -44,6 +48,7 @@ export interface RtcRemoteClientOptions {
 export class RtcRemoteClient {
   private pc: RTCPeerConnection | null = null;
   private videoReceiver: RTCRtpReceiver | null = null;
+  private audioReceiver: RTCRtpReceiver | null = null;
   private ctrlDc: RTCDataChannel | null = null;
   private inputDc: RTCDataChannel | null = null;
   private videoEl: HTMLVideoElement;
@@ -52,6 +57,7 @@ export class RtcRemoteClient {
   private opts: RtcRemoteClientOptions;
   private isWan: boolean;
   private smoothMode: SmoothMode;
+  private lipSyncMs = 0;
   private destroyed = false;
   private connected = false;
   private fellBack = false;
@@ -82,30 +88,40 @@ export class RtcRemoteClient {
     this.canvas = opts.canvas;
     this.isWan = Boolean(opts.isWan);
     this.smoothMode = opts.smoothMode ?? 'smooth';
+    this.lipSyncMs = Math.max(-100, Math.min(100, Math.round(opts.lipSyncMs ?? 0)));
   }
 
-  private applyPlayoutHints(): void {
-    const recv = this.videoReceiver as (RTCRtpReceiver & {
+  private applyReceiverHint(recv: RTCRtpReceiver | null, targetMs: number): void {
+    const r = recv as (RTCRtpReceiver & {
       playoutDelayHint?: number;
       jitterBufferTarget?: number;
     }) | null;
-    if (!recv) return;
-    const targetMs =
-      this.smoothMode === 'smooth'
-        ? this.isWan
-          ? 55
-          : 35
-        : this.isWan
-          ? 25
-          : 15;
+    if (!r) return;
     try {
-      if ('jitterBufferTarget' in recv) recv.jitterBufferTarget = targetMs;
-      if ('playoutDelayHint' in recv) recv.playoutDelayHint = targetMs / 1000;
+      if ('jitterBufferTarget' in r) r.jitterBufferTarget = targetMs;
+      if ('playoutDelayHint' in r) r.playoutDelayHint = targetMs / 1000;
     } catch {}
+  }
+
+  private applyPlayoutHints(): void {
+    const { videoMs, audioMs } = computePlayoutTargetsMs(
+      this.smoothMode,
+      this.isWan,
+      this.lipSyncMs
+    );
+    this.applyReceiverHint(this.videoReceiver, videoMs);
+    this.applyReceiverHint(this.audioReceiver, audioMs);
   }
 
   public setSmoothMode(mode: SmoothMode): void {
     this.smoothMode = mode;
+    if (!this.destroyed) {
+      this.applyPlayoutHints();
+    }
+  }
+
+  public setLipSyncMs(ms: number): void {
+    this.lipSyncMs = Math.max(-100, Math.min(100, Math.round(Number.isFinite(ms) ? ms : 0)));
     if (!this.destroyed) {
       this.applyPlayoutHints();
     }
@@ -306,6 +322,8 @@ export class RtcRemoteClient {
         this.audioEl.autoplay = true;
         this.audioEl.setAttribute('playsinline', 'true');
         this.hasAudio = true;
+        this.audioReceiver = ev.receiver;
+        this.applyPlayoutHints();
         this.opts.onAudioTrack?.();
         if (this.audioEnabled) {
           this.bindMediaSession();
