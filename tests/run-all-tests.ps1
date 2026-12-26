@@ -8,6 +8,15 @@ Write-Host "=====================================================" -ForegroundCo
 # 1. Web Client build + Node TypeScript unit tests
 Write-Host "`n[1/4] web-client: npm run build..." -ForegroundColor Yellow
 Push-Location (Join-Path $root "web-client")
+if (!(Test-Path "node_modules\.bin\tsc.cmd")) {
+    Write-Host "      node_modules belum ditemukan, menginstal dependensi npm..." -ForegroundColor DarkYellow
+    if (Test-Path "package-lock.json") {
+        npm ci
+    } else {
+        npm install
+    }
+    if ($LASTEXITCODE -ne 0) { Pop-Location; exit $LASTEXITCODE }
+}
 npm run build
 if ($LASTEXITCODE -ne 0) { Pop-Location; exit $LASTEXITCODE }
 
@@ -16,9 +25,19 @@ npm test
 if ($LASTEXITCODE -ne 0) { Pop-Location; exit $LASTEXITCODE }
 Pop-Location
 
-# 2. Rust toolchain env
-$env:PATH = "$env:USERPROFILE\.cargo\bin;C:\Users\nurka\.w64devkit\w64devkit\bin;$env:PATH"
-$env:LIBRARY_PATH = "$env:USERPROFILE\.rustup\toolchains\stable-x86_64-pc-windows-gnu\lib\rustlib\x86_64-pc-windows-gnu\lib\self-contained"
+# 2. Rust toolchain env (portable for GNU or MSVC installs)
+$cargoBin = Join-Path $env:USERPROFILE ".cargo\bin"
+if (Test-Path $cargoBin) {
+    $env:PATH = "$cargoBin;$env:PATH"
+}
+$w64Bin = Join-Path $env:USERPROFILE ".w64devkit\w64devkit\bin"
+if (Test-Path $w64Bin) {
+    $env:PATH = "$w64Bin;$env:PATH"
+}
+$gnuLib = Join-Path $env:USERPROFILE ".rustup\toolchains\stable-x86_64-pc-windows-gnu\lib\rustlib\x86_64-pc-windows-gnu\lib\self-contained"
+if (Test-Path $gnuLib) {
+    $env:LIBRARY_PATH = $gnuLib
+}
 
 # 3. Rust unit tests (video H.264/JPEG, audio Opus/ADPCM, WebRTC pacer/BWE, protocol, input)
 Write-Host "`n[3/4] host-agent: unit tests (cargo test --bin remote-laptop)..." -ForegroundColor Yellow

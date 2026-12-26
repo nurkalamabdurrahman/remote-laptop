@@ -49,11 +49,17 @@ Aplikasi kendali jarak jauh laptop Windows dari browser HP tanpa perlu instal ap
 
 ## Build & Pengujian (Developer)
 
-Prasyarat: **Node.js 20+** dan **Rust toolchain** (target Windows).
+Prasyarat: **Node.js 20+** dan **Rust toolchain** (target Windows GNU atau MSVC).
+
+Pada hasil `git clone` baru, `build-release.bat` otomatis menginstal dependensi `web-client` (`npm ci` / `npm install`) sebelum membangun frontend dan binary rilis Rust.
 
 ```powershell
-# Build frontend & binary rilis
+# Build frontend & binary rilis (PowerShell / CMD)
 .\build-release.bat
+
+# Atau dari Git Bash
+./build-release.bat
+# (alternatif: cmd //c build-release.bat)
 
 # Jalankan semua rangkaian pengujian
 powershell -ExecutionPolicy Bypass -File tests\run-all-tests.ps1
