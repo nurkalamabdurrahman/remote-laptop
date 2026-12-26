@@ -444,10 +444,45 @@ pub fn app_data_dir() -> PathBuf {
                     }
                 }
             }
+            if exe_dir.join(".portable").exists() {
+                return exe_dir.to_path_buf();
+            }
+        }
+    }
+    if let Ok(local_app_data) = env::var("LOCALAPPDATA") {
+        let dir = PathBuf::from(local_app_data).join("RemoteLaptop");
+        if fs::create_dir_all(&dir).is_ok() {
+            return dir;
+        }
+    }
+    if let Ok(exe) = env::current_exe() {
+        if let Some(exe_dir) = exe.parent() {
             return exe_dir.to_path_buf();
         }
     }
     env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
+}
+
+pub fn append_app_log(msg: &str) {
+    use std::io::Write;
+    let log_path = app_data_dir().join("app.log");
+    const MAX_LOG_BYTES: u64 = 1_048_576;
+    if let Ok(meta) = fs::metadata(&log_path) {
+        if meta.len() > MAX_LOG_BYTES {
+            let _ = fs::write(&log_path, "");
+        }
+    }
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    if let Ok(mut f) = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&log_path)
+    {
+        let _ = writeln!(f, "[{secs}] {msg}");
+    }
 }
 
 pub fn save_env_key(key: &str, value: &str) {
@@ -726,7 +761,7 @@ pub fn build_bind_addrs(mode: BindMode, port: u16, net: &NetworkSnapshot) -> Vec
 fn parse_cli_flags() -> (BindMode, bool, bool) {
     let mut mode = BindMode::Both;
     let mut open_browser = env::var("NO_OPEN_BROWSER").map(|v| v != "1").unwrap_or(true);
-    let mut tray_mode = false;
+    let mut tray_mode = env::var("NO_TRAY").map(|v| v != "1").unwrap_or(true);
     for arg in env::args().skip(1) {
         match arg.as_str() {
             "--mode=local" => mode = BindMode::Local,
@@ -734,6 +769,7 @@ fn parse_cli_flags() -> (BindMode, bool, bool) {
             "--mode=both" => mode = BindMode::Both,
             "--no-open" => open_browser = false,
             "--tray" => tray_mode = true,
+            "--no-tray" => tray_mode = false,
             _ => {}
         }
     }
@@ -861,6 +897,16 @@ mod tests {
     fn test_app_data_dir_non_empty() {
         let dir = app_data_dir();
         assert!(dir.exists(), "app_data_dir should exist: {}", dir.display());
+    }
+
+    #[test]
+    fn test_append_app_log_writes_line() {
+        let marker = "test-append-app-log-ok";
+        append_app_log(marker);
+        let log_path = app_data_dir().join("app.log");
+        assert!(log_path.exists(), "app.log should exist");
+        let content = fs::read_to_string(&log_path).unwrap_or_default();
+        assert!(content.contains(marker));
     }
 
     #[test]

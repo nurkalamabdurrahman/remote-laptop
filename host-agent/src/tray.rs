@@ -9,6 +9,7 @@ use windows::Win32::Foundation::{
     CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE, HWND, LPARAM, LRESULT, POINT, WPARAM,
 };
 use windows::Win32::System::Console::GetConsoleWindow;
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::CreateMutexW;
 use windows::Win32::UI::Shell::{
     Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY,
@@ -28,9 +29,10 @@ const WM_TRAYICON: u32 = WM_USER + 1;
 const TIMER_TOOLTIP_ID: usize = 1;
 const ID_TRAY_OPEN: usize = 1001;
 const ID_TRAY_COPY_URL: usize = 1002;
-const ID_TRAY_AWAKE: usize = 1003;
-const ID_TRAY_AUTOSTART: usize = 1004;
-const ID_TRAY_QUIT: usize = 1005;
+const ID_TRAY_OPEN_DATA: usize = 1003;
+const ID_TRAY_AWAKE: usize = 1004;
+const ID_TRAY_AUTOSTART: usize = 1005;
+const ID_TRAY_QUIT: usize = 1006;
 
 pub struct SingleInstanceGuard(HANDLE);
 
@@ -87,7 +89,7 @@ pub fn configure_autostart(enable: bool) -> Result<String, String> {
     }
 
     let exe = std::env::current_exe().map_err(|e| format!("Gagal membaca path exe: {e}"))?;
-    let tr = format!("\"{}\" --mode=both --tray", exe.display());
+    let tr = format!("\"{}\" --mode=both --tray --no-open", exe.display());
 
     let try_create = |rl: &str| {
         std::process::Command::new("schtasks")
@@ -159,6 +161,15 @@ fn build_tooltip(st: &TrayState) -> String {
 fn open_url_in_browser(url: &str) {
     let _ = std::process::Command::new("cmd")
         .args(["/C", "start", "", url])
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn();
+}
+
+fn open_data_folder() {
+    let dir = crate::config::app_data_dir();
+    let _ = std::process::Command::new("explorer")
+        .arg(dir)
+        .creation_flags(CREATE_NO_WINDOW)
         .spawn();
 }
 
@@ -223,6 +234,7 @@ unsafe extern "system" fn tray_wnd_proc(
                         .unwrap_or(env!("CARGO_PKG_VERSION"));
                     let open_lbl = to_wide(&format!("Open Host Console (v{ver})"));
                     let copy_lbl = to_wide("Copy Pairing URL");
+                    let data_lbl = to_wide("Open Data & Logs Folder");
                     let awake_on = TRAY_STATE
                         .get()
                         .map(|s| s.keep_awake.load(Ordering::Relaxed))
@@ -245,6 +257,7 @@ unsafe extern "system" fn tray_wnd_proc(
 
                     let _ = AppendMenuW(menu, MF_STRING, ID_TRAY_OPEN, PCWSTR(open_lbl.as_ptr()));
                     let _ = AppendMenuW(menu, MF_STRING, ID_TRAY_COPY_URL, PCWSTR(copy_lbl.as_ptr()));
+                    let _ = AppendMenuW(menu, MF_STRING, ID_TRAY_OPEN_DATA, PCWSTR(data_lbl.as_ptr()));
                     let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
                     let _ = AppendMenuW(menu, MF_STRING, ID_TRAY_AWAKE, PCWSTR(awake_lbl.as_ptr()));
                     let _ = AppendMenuW(
@@ -282,6 +295,7 @@ unsafe extern "system" fn tray_wnd_proc(
                             let _ = crate::input::set_clipboard_text(&url);
                         }
                     }
+                    ID_TRAY_OPEN_DATA => open_data_folder(),
                     ID_TRAY_AWAKE => {
                         let prev = st.keep_awake.load(Ordering::Relaxed);
                         st.keep_awake.store(!prev, Ordering::Relaxed);
@@ -380,7 +394,11 @@ pub fn spawn_tray_icon(
                 return;
             };
 
-            let icon = LoadIconW(None, IDI_APPLICATION).unwrap_or_default();
+            let icon = GetModuleHandleW(None)
+                .ok()
+                .and_then(|hmod| LoadIconW(hmod, PCWSTR(1 as *const u16)).ok())
+                .or_else(|| LoadIconW(None, IDI_APPLICATION).ok())
+                .unwrap_or_default();
 
             let mut nid = NOTIFYICONDATAW {
                 cbSize: size_of::<NOTIFYICONDATAW>() as u32,

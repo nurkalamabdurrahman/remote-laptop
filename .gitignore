@@ -11,6 +11,7 @@
 .env
 .trusted_devices
 certs/
+/dist/
 release-*/
 *.pem
 *.key

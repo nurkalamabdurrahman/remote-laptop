@@ -1,3 +1,5 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 mod audio;
 mod auth;
 mod config;
@@ -2838,8 +2840,17 @@ async fn serve_listener(listener: TcpListener, app: Router, tls: Option<TlsAccep
 
 #[tokio::main(flavor = "multi_thread", worker_threads = 2)]
 async fn main() {
+    std::panic::set_hook(Box::new(|info| {
+        config::append_app_log(&format!("PANIC: {info}"));
+    }));
     input::enable_dpi_awareness();
     let config = Arc::new(load_config());
+    config::append_app_log(&format!(
+        "Starting REMOTE.LAPTOP v{APP_VERSION} (mode={}, port={}, data_dir={})",
+        config.mode.as_str(),
+        config.port,
+        config::app_data_dir().display()
+    ));
     let no_single = std::env::var("NO_SINGLE_INSTANCE")
         .map(|v| v == "1")
         .unwrap_or(false);
@@ -2849,15 +2860,16 @@ async fn main() {
         match tray::acquire_single_instance(config.port) {
             Some(guard) => Some(guard),
             None => {
-                println!(
-                    "[REMOTE.LAPTOP] Instance sudah berjalan di port {} — membuka Host Console...",
+                config::append_app_log(&format!(
+                    "Instance already running on port {}; opening Host Console.",
                     config.port
-                );
+                ));
                 if config.open_browser {
                     let url = format!("http://127.0.0.1:{}/host", config.port);
-                    let _ = std::process::Command::new("cmd")
-                        .args(["/C", "start", "", &url])
-                        .spawn();
+                    let mut cmd = std::process::Command::new("cmd");
+                    cmd.args(["/C", "start", "", &url]);
+                    std::os::windows::process::CommandExt::creation_flags(&mut cmd, 0x0800_0000);
+                    let _ = cmd.spawn();
                 }
                 return;
             }
@@ -3114,7 +3126,7 @@ async fn main() {
 
     let (shutdown_tx, mut shutdown_rx) = oneshot::channel::<()>();
     let disable_tray = std::env::var("NO_TRAY").map(|v| v == "1").unwrap_or(false);
-    let tray_active = !disable_tray && config.open_browser && config.tray_mode;
+    let tray_active = !disable_tray && config.tray_mode;
     if tray_active {
         let tray_state = state.clone();
         let pairing_url_fn: Arc<dyn Fn() -> String + Send + Sync> = Arc::new(move || {
@@ -3160,9 +3172,10 @@ async fn main() {
     }
 
     if config.open_browser {
-        let _ = std::process::Command::new("cmd")
-            .args(["/C", "start", "", &host_url])
-            .spawn();
+        let mut cmd = std::process::Command::new("cmd");
+        cmd.args(["/C", "start", "", &host_url]);
+        std::os::windows::process::CommandExt::creation_flags(&mut cmd, 0x0800_0000);
+        let _ = cmd.spawn();
     }
 
     tokio::select! {
