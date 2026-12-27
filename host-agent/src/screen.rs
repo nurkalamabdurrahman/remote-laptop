@@ -1,5 +1,5 @@
 use std::mem::size_of;
-use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -59,6 +59,10 @@ pub fn fold_encode_ewma(prev_ms: f32, sample_us: u32) -> f32 {
 
 pub fn should_schedule_async_flush(is_async: bool, encode_ok: bool) -> bool {
     is_async && encode_ok
+}
+
+pub fn is_h264_in_cooldown(retry_after_ms: u64, now_ms: u64) -> bool {
+    retry_after_ms > 0 && now_ms < retry_after_ms
 }
 
 pub fn compute_target_bitrate(base_br: u32, min_br: u32, bwe_now: u32, bwe_scale_pct: u8) -> u32 {
@@ -898,10 +902,10 @@ pub fn tier_profile_for(cfg_quality: u8, force_eco: bool) -> TierProfile {
     } else {
         TierProfile {
             tier: StreamTier::Hd,
-            max_fps: 60,
+            max_fps: 35,
             max_in_flight: 4,
             h264_scale_pct: 100,
-            h264_bitrate: 4_500_000,
+            h264_bitrate: 3_600_000,
             jpeg_scale_pct: 82,
             jpeg_idle_quality: 76,
             jpeg_motion_quality: 66,
@@ -1383,15 +1387,17 @@ pub fn spawn_screen_worker(controls: StreamControls) -> ScreenWorkerChannels {
     let (frame_tx, frame_rx) = watch::channel(initial_frame);
     let (cursor_tx, cursor_rx) = watch::channel(encode_cursor_sync(0, 0));
     let (cursor_shape_tx, cursor_shape_rx) = watch::channel(Arc::new(Vec::new()));
-    let (rtc_video_tx, _) = broadcast::channel::<Arc<H264Sample>>(3);
+    let (rtc_video_tx, _) = broadcast::channel::<Arc<H264Sample>>(10);
     let stream_start = Instant::now();
     let gpu_mailbox: GpuMailbox = Arc::new((Mutex::new(None), Condvar::new()));
-    let h264_failed_flag = Arc::new(AtomicBool::new(false));
+    let h264_retry_after_ms = Arc::new(AtomicU64::new(0));
+    let gpu_has_cached_frame = Arc::new(AtomicBool::new(false));
 
     // Stage 2 thread: owns MfH264Encoder so DXGI ReleaseFrame() never waits on QSV encode/re-init.
     {
         let mailbox = gpu_mailbox.clone();
-        let failed = h264_failed_flag.clone();
+        let retry_after = h264_retry_after_ms.clone();
+        let has_cached_enc = gpu_has_cached_frame.clone();
         let controls_enc = controls.clone();
         let frame_tx_enc = frame_tx.clone();
         let rtc_video_tx_enc = rtc_video_tx.clone();
@@ -1480,10 +1486,14 @@ pub fn spawn_screen_worker(controls: StreamControls) -> ScreenWorkerChannels {
                                             Ok(_) => {}
                                             Err(err) => {
                                                 eprintln!(
-                                                    "[H264] Zero-copy follow-up failed ({err}), falling back"
+                                                    "[H264] Zero-copy follow-up failed ({err}), cooldown 3s"
                                                 );
                                                 h264_enc = None;
-                                                failed.store(true, Ordering::Release);
+                                                has_cached_enc.store(false, Ordering::Release);
+                                                retry_after.store(
+                                                    stream_start.elapsed().as_millis() as u64 + 3000,
+                                                    Ordering::Release,
+                                                );
                                             }
                                         }
                                     }
@@ -1497,6 +1507,7 @@ pub fn spawn_screen_worker(controls: StreamControls) -> ScreenWorkerChannels {
                         GpuEncodeMsg::Reset => {
                             h264_enc = None;
                             follow_up_at = None;
+                            has_cached_enc.store(false, Ordering::Release);
                         }
                         GpuEncodeMsg::CachedKeyframe {
                             rtc_on,
@@ -1566,11 +1577,15 @@ pub fn spawn_screen_worker(controls: StreamControls) -> ScreenWorkerChannels {
                                         }
                                         Err(err) => {
                                             eprintln!(
-                                                "[H264] Zero-copy cached KF failed ({err}), falling back"
+                                                "[H264] Zero-copy cached KF failed ({err}), cooldown 3s"
                                             );
                                             h264_enc = None;
                                             follow_up_at = None;
-                                            failed.store(true, Ordering::Release);
+                                            has_cached_enc.store(false, Ordering::Release);
+                                            retry_after.store(
+                                                stream_start.elapsed().as_millis() as u64 + 3000,
+                                                Ordering::Release,
+                                            );
                                         }
                                     }
                                 }
@@ -1622,11 +1637,15 @@ pub fn spawn_screen_worker(controls: StreamControls) -> ScreenWorkerChannels {
                                     }
                                     Err(err) => {
                                         eprintln!(
-                                            "[H264] Zero-copy init failed ({err}), falling back"
+                                            "[H264] Zero-copy init failed ({err}), cooldown 3s"
                                         );
                                         h264_enc = None;
                                         follow_up_at = None;
-                                        failed.store(true, Ordering::Release);
+                                        has_cached_enc.store(false, Ordering::Release);
+                                        retry_after.store(
+                                            stream_start.elapsed().as_millis() as u64 + 3000,
+                                            Ordering::Release,
+                                        );
                                         continue;
                                     }
                                 }
@@ -1708,6 +1727,8 @@ pub fn spawn_screen_worker(controls: StreamControls) -> ScreenWorkerChannels {
                                 }
                                 match enc_res {
                                     Ok((bytes, is_idr)) if !bytes.is_empty() => {
+                                        has_cached_enc
+                                            .store(enc.has_cached_nv12(), Ordering::Release);
                                         let ts = next_monotonic_ts(
                                             capture_ts_90k,
                                             &mut last_emitted_ts_90k,
@@ -1731,6 +1752,8 @@ pub fn spawn_screen_worker(controls: StreamControls) -> ScreenWorkerChannels {
                                         }
                                     }
                                     Ok(_) => {
+                                        has_cached_enc
+                                            .store(enc.has_cached_nv12(), Ordering::Release);
                                         if should_schedule_async_flush(enc.is_async(), true) {
                                             follow_up_at =
                                                 Some(Instant::now() + Duration::from_millis(25));
@@ -1738,11 +1761,15 @@ pub fn spawn_screen_worker(controls: StreamControls) -> ScreenWorkerChannels {
                                     }
                                     Err(err) => {
                                         eprintln!(
-                                            "[H264] Zero-copy encode failed ({err}), falling back"
+                                            "[H264] Zero-copy encode failed ({err}), cooldown 3s"
                                         );
                                         h264_enc = None;
                                         follow_up_at = None;
-                                        failed.store(true, Ordering::Release);
+                                        has_cached_enc.store(false, Ordering::Release);
+                                        retry_after.store(
+                                            stream_start.elapsed().as_millis() as u64 + 3000,
+                                            Ordering::Release,
+                                        );
                                     }
                                 }
                             }
@@ -1755,7 +1782,8 @@ pub fn spawn_screen_worker(controls: StreamControls) -> ScreenWorkerChannels {
 
     let rtc_video_tx_thread = rtc_video_tx.clone();
     let gpu_mailbox_cap = gpu_mailbox;
-    let h264_failed_cap = h264_failed_flag;
+    let h264_retry_cap = h264_retry_after_ms;
+    let gpu_has_cached_cap = gpu_has_cached_frame;
 
     // Stage 1 thread: DXGI capture + GPU VideoProcessorBlt (<0.5ms) + immediate ReleaseFrame().
     std::thread::Builder::new()
@@ -1794,6 +1822,8 @@ pub fn spawn_screen_worker(controls: StreamControls) -> ScreenWorkerChannels {
             let mut next_frame_at: Option<Instant> = None;
             let mut encode_ewma_ms: f32 = 16.0;
             let mut last_seen_encode_seq: u32 = controls.encode_seq.load(Ordering::Acquire);
+            let mut last_cached_kf_at = Instant::now() - Duration::from_secs(1);
+            let mut mailbox_overwrites: u8 = 0;
             let mut timer_active = false;
 
             loop {
@@ -1850,6 +1880,7 @@ pub fn spawn_screen_worker(controls: StreamControls) -> ScreenWorkerChannels {
                     slow_encode_until = None;
                     next_frame_at = None;
                     encode_ewma_ms = 16.0;
+                    mailbox_overwrites = 0;
                     last_seen_encode_seq = controls.encode_seq.load(Ordering::Acquire);
                     std::thread::sleep(Duration::from_millis(80));
                     continue;
@@ -1868,6 +1899,8 @@ pub fn spawn_screen_worker(controls: StreamControls) -> ScreenWorkerChannels {
                 let just_connected = !last_client_state;
                 last_client_state = true;
                 if just_connected {
+                    h264_retry_cap.store(0, Ordering::Release);
+                    mailbox_overwrites = 0;
                     crate::input::nudge_display_wake();
                 }
 
@@ -1895,6 +1928,7 @@ pub fn spawn_screen_worker(controls: StreamControls) -> ScreenWorkerChannels {
                     slow_encode_until = None;
                     next_frame_at = None;
                     encode_ewma_ms = 16.0;
+                    mailbox_overwrites = 0;
                     last_seen_encode_seq = controls.encode_seq.load(Ordering::Acquire);
                     std::thread::sleep(Duration::from_millis(60));
                     continue;
@@ -1946,7 +1980,9 @@ pub fn spawn_screen_worker(controls: StreamControls) -> ScreenWorkerChannels {
                     StreamTier::Norm if rtt > 260 => eff_max_fps = eff_max_fps.min(24),
                     _ => {}
                 }
-                let h264_failed = h264_failed_cap.load(Ordering::Acquire);
+                let now_stream_ms = stream_start.elapsed().as_millis() as u64;
+                let h264_failed =
+                    is_h264_in_cooldown(h264_retry_cap.load(Ordering::Acquire), now_stream_ms);
                 let want_h264 = (rtc_on || controls.use_h264.load(Ordering::Relaxed)) && !h264_failed;
                 if want_h264 {
                     let enc_seq = controls.encode_seq.load(Ordering::Acquire);
@@ -2000,9 +2036,16 @@ pub fn spawn_screen_worker(controls: StreamControls) -> ScreenWorkerChannels {
                 // Stage 1 zero-copy GPU path: DXGI VRAM -> D3D11VideoProcessorBlt -> Flush -> ReleaseFrame().
                 // Encoding happens asynchronously on h264-gpu-encode via drop-oldest single-slot mailbox.
                 let try_zero_copy = want_h264 && dxgi.is_some();
-                if try_zero_copy && !need_keyframe && gpu_mailbox_has_frame(&gpu_mailbox_cap) {
-                    std::thread::sleep(Duration::from_millis(4));
-                    continue;
+                if try_zero_copy && !need_keyframe {
+                    if gpu_mailbox_has_frame(&gpu_mailbox_cap) {
+                        if mailbox_overwrites >= 1 {
+                            std::thread::sleep(Duration::from_millis(6));
+                            continue;
+                        }
+                        mailbox_overwrites += 1;
+                    } else {
+                        mailbox_overwrites = 0;
+                    }
                 }
                 let mut zc_used = false;
                 if try_zero_copy {
@@ -2099,16 +2142,25 @@ pub fn spawn_screen_worker(controls: StreamControls) -> ScreenWorkerChannels {
                             }
                             Ok(None) => {
                                 if need_keyframe {
-                                    push_gpu_msg(
-                                        &gpu_mailbox_cap,
-                                        GpuEncodeMsg::CachedKeyframe {
-                                            rtc_on,
-                                            src_w: prev_desktop_dims.0,
-                                            src_h: prev_desktop_dims.1,
-                                        },
-                                    );
+                                    if gpu_has_cached_cap.load(Ordering::Acquire) {
+                                        if last_cached_kf_at.elapsed() >= Duration::from_millis(150) {
+                                            last_cached_kf_at = Instant::now();
+                                            push_gpu_msg(
+                                                &gpu_mailbox_cap,
+                                                GpuEncodeMsg::CachedKeyframe {
+                                                    rtc_on,
+                                                    src_w: prev_desktop_dims.0,
+                                                    src_h: prev_desktop_dims.1,
+                                                },
+                                            );
+                                        }
+                                        zc_used = true;
+                                    }
+                                    // If GPU encoder has no cached NV12 yet (e.g. fresh connect on static desktop),
+                                    // leave zc_used = false so GDI static keyframe capture produces a real IDR!
+                                } else {
+                                    zc_used = true;
                                 }
-                                zc_used = true;
                             }
                             Err(code) => {
                                 reset_dxgi = true;
@@ -2129,8 +2181,12 @@ pub fn spawn_screen_worker(controls: StreamControls) -> ScreenWorkerChannels {
                     } else if conv_failed {
                         gpu_conv = None;
                         push_gpu_msg(&gpu_mailbox_cap, GpuEncodeMsg::Reset);
-                        h264_failed_cap.store(true, Ordering::Release);
+                        h264_retry_cap.store(
+                            stream_start.elapsed().as_millis() as u64 + 3000,
+                            Ordering::Release,
+                        );
                     } else if let Some(msg) = queued_frame {
+                        h264_enc = None;
                         push_gpu_msg(&gpu_mailbox_cap, msg);
                         zc_used = true;
                         frame_sent_this_tick = true;
@@ -2253,9 +2309,12 @@ pub fn spawn_screen_worker(controls: StreamControls) -> ScreenWorkerChannels {
                                         freshly_created = true;
                                     }
                                     Err(err) => {
-                                        eprintln!("[H264] Init failed ({err}), falling back to JPEG");
+                                        eprintln!("[H264] Init failed ({err}), cooldown 3s");
                                         h264_enc = None;
-                                        h264_failed_cap.store(true, Ordering::Release);
+                                        h264_retry_cap.store(
+                                            stream_start.elapsed().as_millis() as u64 + 3000,
+                                            Ordering::Release,
+                                        );
                                     }
                                 }
                             }
@@ -2316,15 +2375,24 @@ pub fn spawn_screen_worker(controls: StreamControls) -> ScreenWorkerChannels {
                                     }
                                     Ok(_) => {}
                                     Err(err) => {
-                                        eprintln!("[H264] Encode failed ({err}), falling back to JPEG");
+                                        eprintln!("[H264] Encode failed ({err}), cooldown 3s");
                                         h264_enc = None;
-                                        h264_failed_cap.store(true, Ordering::Release);
+                                        h264_retry_cap.store(
+                                            stream_start.elapsed().as_millis() as u64 + 3000,
+                                            Ordering::Release,
+                                        );
                                     }
                                 }
                             }
                         }
 
-                        if !frame_sent_this_tick && (!want_h264 || h264_failed_cap.load(Ordering::Acquire)) {
+                        if !frame_sent_this_tick
+                            && (!want_h264
+                                || is_h264_in_cooldown(
+                                    h264_retry_cap.load(Ordering::Acquire),
+                                    stream_start.elapsed().as_millis() as u64,
+                                ))
+                        {
                         let enc_t0 = Instant::now();
                         if need_keyframe
                             || prev_scaled_dims != (dst_w, dst_h)
@@ -2877,5 +2945,15 @@ mod tests {
         }
         assert!(ewma < 14.0, "expected EWMA to recover below 14ms, got {ewma}");
         assert_eq!(compute_adaptive_fps_cap(ewma), 60);
+    }
+
+    #[test]
+    fn test_h264_cooldown_recovery() {
+        assert!(!is_h264_in_cooldown(0, 0));
+        assert!(!is_h264_in_cooldown(0, 50_000));
+        assert!(is_h264_in_cooldown(5_000, 2_000));
+        assert!(is_h264_in_cooldown(5_000, 4_999));
+        assert!(!is_h264_in_cooldown(5_000, 5_000));
+        assert!(!is_h264_in_cooldown(5_000, 8_000));
     }
 }

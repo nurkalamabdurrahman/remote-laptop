@@ -3,7 +3,7 @@ setlocal
 cd /d "%~dp0"
 
 echo ========================================================
-echo   BUILD REMOTE.LAPTOP v1.8.1 (CLEAN WEB + HOST)
+echo   BUILD REMOTE.LAPTOP v1.8.2 (CLEAN WEB + HOST)
 echo ========================================================
 
 where npm >nul 2>&1
@@ -69,5 +69,5 @@ if errorlevel 1 (
 )
 popd
 
-echo [SELESAI] Jalankan start-remote.bat untuk memakai REMOTE.LAPTOP v1.8.1.
+echo [SELESAI] Jalankan start-remote.bat untuk memakai REMOTE.LAPTOP v1.8.2.
 endlocal

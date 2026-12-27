@@ -2403,27 +2403,45 @@ async fn build_audio_devices_json(state: &AppState, extra: Option<String>) -> St
 }
 
 async fn audio_devices_handler(
+    Extension(PeerIp(peer_ip)): Extension<PeerIp>,
     headers: HeaderMap,
     Query(params): Query<HashMap<String, String>>,
     State(state): State<AppState>,
 ) -> Response {
+    if !check_pin_rate_limit(&state.pin_fail_tracker, peer_ip) {
+        return json_response(
+            StatusCode::TOO_MANY_REQUESTS,
+            "{\"error\":\"Too many failed attempts\"}".to_string(),
+        );
+    }
     let secret = extract_secret(&headers, &params);
     if verify_secret_or_trusted(&state, &secret).is_none() {
+        record_pin_failure(&state.pin_fail_tracker, peer_ip);
         return json_response(StatusCode::UNAUTHORIZED, "{\"error\":\"Unauthorized\"}".to_string());
     }
+    clear_pin_failure(&state.pin_fail_tracker, peer_ip);
     let body = build_audio_devices_json(&state, None).await;
     json_response(StatusCode::OK, body)
 }
 
 async fn audio_select_handler(
+    Extension(PeerIp(peer_ip)): Extension<PeerIp>,
     headers: HeaderMap,
     Query(params): Query<HashMap<String, String>>,
     State(state): State<AppState>,
 ) -> Response {
+    if !check_pin_rate_limit(&state.pin_fail_tracker, peer_ip) {
+        return json_response(
+            StatusCode::TOO_MANY_REQUESTS,
+            "{\"error\":\"Too many failed attempts\"}".to_string(),
+        );
+    }
     let secret = extract_secret(&headers, &params);
     if verify_secret_or_trusted(&state, &secret).is_none() {
+        record_pin_failure(&state.pin_fail_tracker, peer_ip);
         return json_response(StatusCode::UNAUTHORIZED, "{\"error\":\"Unauthorized\"}".to_string());
     }
+    clear_pin_failure(&state.pin_fail_tracker, peer_ip);
     let target = params
         .get("target")
         .map(|s| s.trim().to_string())

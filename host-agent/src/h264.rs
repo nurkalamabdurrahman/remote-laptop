@@ -464,6 +464,8 @@ pub struct MfH264Encoder {
     fps: u32,
     bitrate: u32,
     frame_idx: u64,
+    start_time: std::time::Instant,
+    last_pts_100ns: i64,
     need_input_count: u32,
     mft_provides_samples: bool,
     nv12_buf: Vec<u8>,
@@ -678,6 +680,8 @@ impl MfH264Encoder {
                 fps,
                 bitrate,
                 frame_idx: 0,
+                start_time: std::time::Instant::now(),
+                last_pts_100ns: 0,
                 need_input_count: 0,
                 mft_provides_samples,
                 nv12_buf: Vec::new(),
@@ -839,7 +843,13 @@ impl MfH264Encoder {
         }
 
         let dur_100ns = 10_000_000i64 / self.fps as i64;
-        let pts_100ns = self.frame_idx as i64 * dur_100ns;
+        let wall_100ns = (self.start_time.elapsed().as_nanos() / 100) as i64;
+        let pts_100ns = if self.frame_idx == 0 {
+            0
+        } else {
+            wall_100ns.max(self.last_pts_100ns + 10_000)
+        };
+        self.last_pts_100ns = pts_100ns;
         self.frame_idx = self.frame_idx.wrapping_add(1);
         let _ = sample.SetSampleTime(pts_100ns);
         let _ = sample.SetSampleDuration(dur_100ns);

@@ -51,6 +51,7 @@ export class ScreenRenderer {
   private hasCursorSprite = false;
   private cursorHidden = false;
   private lastCursorKey = '';
+  private lastSpriteSizeKey = '';
   private maxBackingWidth = 1024;
   private statsTimer: number | null = null;
   private rtcActive = false;
@@ -64,6 +65,10 @@ export class ScreenRenderer {
   private cachedVideoBoxH = 0;
   private cachedGlBoxW = 0;
   private cachedGlBoxH = 0;
+  private cachedContainerRect: { left: number; top: number; width: number; height: number } | null = null;
+  private invalidateContainerRect = (): void => {
+    this.cachedContainerRect = null;
+  };
   private resizeObserver: ResizeObserver | null = null;
   private destroyed = false;
 
@@ -89,6 +94,7 @@ export class ScreenRenderer {
 
     if (typeof ResizeObserver !== 'undefined') {
       this.resizeObserver = new ResizeObserver((entries) => {
+        this.cachedContainerRect = null;
         for (const entry of entries) {
           const w = entry.contentRect.width;
           const h = entry.contentRect.height;
@@ -128,10 +134,14 @@ export class ScreenRenderer {
       });
       this.resizeObserver.observe(this.canvas);
     }
+    window.addEventListener('resize', this.invalidateContainerRect, { passive: true });
+    window.addEventListener('scroll', this.invalidateContainerRect, { passive: true });
   }
 
   public destroy(): void {
     this.destroyed = true;
+    window.removeEventListener('resize', this.invalidateContainerRect);
+    window.removeEventListener('scroll', this.invalidateContainerRect);
     if (this.transformRafId !== null) {
       cancelAnimationFrame(this.transformRafId);
       this.transformRafId = null;
@@ -230,6 +240,7 @@ export class ScreenRenderer {
     this.cursorHotY = hotY;
     this.hasCursorSprite = true;
     this.lastCursorKey = '';
+    this.lastSpriteSizeKey = '';
     this.cursorEl.classList.add('has-sprite');
     this.positionCursorOverlay();
   }
@@ -282,7 +293,12 @@ export class ScreenRenderer {
           : activeEl.height;
     if (vidW <= 0 || vidH <= 0) return null;
 
-    const rect = container.getBoundingClientRect();
+    let rect = this.cachedContainerRect;
+    if (!rect) {
+      const raw = container.getBoundingClientRect();
+      rect = { left: raw.left, top: raw.top, width: raw.width, height: raw.height };
+      this.cachedContainerRect = rect;
+    }
     const boxW = rect.width;
     const boxH = rect.height;
     if (boxW <= 0 || boxH <= 0) return null;
@@ -737,10 +753,14 @@ export class ScreenRenderer {
     if (this.hasCursorSprite && this.cursorCanvas) {
       const sw = Math.max(1, Math.round(this.cursorW * spriteScale));
       const sh = Math.max(1, Math.round(this.cursorH * spriteScale));
-      this.cursorCanvas.style.width = `${sw}px`;
-      this.cursorCanvas.style.height = `${sh}px`;
-      this.cursorEl.style.width = `${sw}px`;
-      this.cursorEl.style.height = `${sh}px`;
+      const sizeKey = `${sw}x${sh}`;
+      if (sizeKey !== this.lastSpriteSizeKey) {
+        this.lastSpriteSizeKey = sizeKey;
+        this.cursorCanvas.style.width = `${sw}px`;
+        this.cursorCanvas.style.height = `${sh}px`;
+        this.cursorEl.style.width = `${sw}px`;
+        this.cursorEl.style.height = `${sh}px`;
+      }
     }
   }
 }

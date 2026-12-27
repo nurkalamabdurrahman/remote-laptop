@@ -2,7 +2,7 @@ use std::ffi::c_void;
 use std::ptr::null_mut;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use tokio::sync::broadcast;
 use windows::core::{GUID, HRESULT, PCWSTR};
@@ -409,6 +409,7 @@ unsafe fn run_loopback_inner(
     let mut opus_hangover: u16 = 0;
     let mut opus_in_silence = true;
     let mut prev_rtc_audio_on = false;
+    let mut mute_retry_after: Option<Instant> = None;
 
     while controls.enabled.load(Ordering::Relaxed)
         || controls.rtc_audio_active.load(Ordering::Relaxed)
@@ -420,7 +421,19 @@ unsafe fn run_loopback_inner(
         }
 
         let want_mute = controls.mute_laptop.load(Ordering::Relaxed);
-        apply_laptop_mute(controls, want_mute);
+        let cur_muted = controls.laptop_muted_by_us.load(Ordering::Acquire);
+        if want_mute != cur_muted
+            && mute_retry_after.map(|t| Instant::now() >= t).unwrap_or(true)
+        {
+            apply_laptop_mute(controls, want_mute);
+            if want_mute && !controls.laptop_muted_by_us.load(Ordering::Acquire) {
+                mute_retry_after = Some(Instant::now() + Duration::from_secs(2));
+            } else {
+                mute_retry_after = None;
+            }
+        } else if !want_mute {
+            mute_retry_after = None;
+        }
 
         let rtc_audio_on = controls.rtc_audio_active.load(Ordering::Relaxed);
         if rtc_audio_on && !prev_rtc_audio_on {
@@ -430,7 +443,7 @@ unsafe fn run_loopback_inner(
             opus_hangover = 0;
         }
         prev_rtc_audio_on = rtc_audio_on;
-        let ws_audio_on = controls.ws_audio_active.load(Ordering::Relaxed) || !rtc_audio_on;
+        let ws_audio_on = controls.ws_audio_active.load(Ordering::Relaxed) && tx.receiver_count() > 0;
 
         std::thread::sleep(Duration::from_millis(10));
 

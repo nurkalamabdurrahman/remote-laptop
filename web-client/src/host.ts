@@ -98,7 +98,7 @@ export function bootHostConsole(app: HTMLElement): void {
       <div class="gate-frame">
         <header class="gate-header">
           <div style="display: flex; align-items: center; gap: 10px; flex-wrap: wrap;">
-            <div class="mono gate-title" id="gate-title">REMOTE.LAPTOP · v1.8.1</div>
+            <div class="mono gate-title" id="gate-title">REMOTE.LAPTOP · v1.8.2</div>
             <span class="pill" id="host-summary-pill">Siap dihubungkan</span>
           </div>
           <button class="btn gate-rotate-btn" id="btn-rotate" type="button">↻ Ganti PIN</button>

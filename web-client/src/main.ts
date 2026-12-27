@@ -21,7 +21,7 @@ import { RtcRemoteClient, type SmoothMode } from './rtcClient';
 import { TouchpadController } from './touchpad';
 import { WebGLVideoRenderer, type SharpnessMode } from './webglRenderer';
 
-const APP_VERSION = '1.8.1';
+const APP_VERSION = '1.8.2';
 const TOKEN_KEY = 'remote_laptop_rust_token_v1';
 const DEVICE_ID_KEY = 'remote_laptop_device_id_v1';
 const THEME_KEY = 'remote_laptop_theme_v1';
@@ -45,7 +45,7 @@ const PRESETS: Record<
   ultra: { label: 'Super Hemat', desc: '15fps · 32k mono', quality: 28, fps: 15, maxBackingW: 640 },
   eco: { label: 'Hemat', desc: 'Irit kuota', quality: 36, fps: 24, maxBackingW: 768 },
   norm: { label: 'Normal', desc: 'Seimbang', quality: 54, fps: 30, maxBackingW: 1024 },
-  hd: { label: 'HD', desc: 'Jernih 60fps', quality: 78, fps: 60, maxBackingW: 1920 },
+  hd: { label: 'HD', desc: 'Jernih 35fps', quality: 78, fps: 35, maxBackingW: 1920 },
 };
 
 const app = document.getElementById('app')!;

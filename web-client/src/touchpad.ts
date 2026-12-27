@@ -354,6 +354,9 @@ export class TouchpadController {
       if (sendX !== 0 || sendY !== 0) {
         if (this.deltaEl) this.deltaEl.textContent = `Δ${sendX},${sendY}`;
         this.lastMoveSentAt = now;
+        if (!this.directTouch) {
+          this.renderer.nudgeCursorLocal(sendX, sendY);
+        }
         this.sendBinary(encodeMouseMove(sendX, sendY));
       }
     }

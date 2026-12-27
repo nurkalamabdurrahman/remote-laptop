@@ -43,18 +43,20 @@ pub struct DelayGradientController {
     prev_rtt_ms: f64,
     initialized: bool,
     scale_pct: u8,
+    is_wan: bool,
     last_adjust_at: Instant,
     last_congestion_at: Instant,
 }
 
 impl DelayGradientController {
-    pub fn new(now: Instant) -> Self {
+    pub fn new(now: Instant, is_wan: bool) -> Self {
         Self {
             rtt_min_ms: 0.0,
             rtt_min_at: now,
             prev_rtt_ms: 0.0,
             initialized: false,
             scale_pct: 100,
+            is_wan,
             last_adjust_at: now - Duration::from_secs(10),
             last_congestion_at: now - Duration::from_secs(10),
         }
@@ -84,13 +86,18 @@ impl DelayGradientController {
         let queue_delay = rtt - self.rtt_min_ms;
         let gradient = rtt - self.prev_rtt_ms;
 
-        if (queue_delay > 28.0 || gradient >= 22.0)
-            && now.duration_since(self.last_adjust_at) >= Duration::from_millis(500)
-        {
-            self.scale_pct = self.scale_pct.saturating_sub(12).max(45);
+        let (congested, recover_ok, step_down, min_scale) = if self.is_wan {
+            (queue_delay > 28.0 || gradient >= 22.0, queue_delay <= 8.0, 12u8, 45u8)
+        } else {
+            // LAN Wi-Fi 2.4 GHz experiences normal 30-110ms airtime jitter with 0% loss
+            (queue_delay > 120.0 && gradient >= 45.0, queue_delay <= 55.0, 8u8, 70u8)
+        };
+
+        if congested && now.duration_since(self.last_adjust_at) >= Duration::from_millis(500) {
+            self.scale_pct = self.scale_pct.saturating_sub(step_down).max(min_scale);
             self.last_congestion_at = now;
             self.last_adjust_at = now;
-        } else if queue_delay <= 8.0
+        } else if recover_ok
             && now.duration_since(self.last_congestion_at) >= Duration::from_secs(2)
             && now.duration_since(self.last_adjust_at) >= Duration::from_secs(1)
         {
@@ -104,7 +111,8 @@ impl DelayGradientController {
 
     pub fn on_keyframe_request(&mut self, now: Instant) -> u8 {
         if now.duration_since(self.last_adjust_at) >= Duration::from_secs(1) {
-            self.scale_pct = self.scale_pct.saturating_sub(10).max(50);
+            let (step_down, min_scale) = if self.is_wan { (10u8, 50u8) } else { (5u8, 75u8) };
+            self.scale_pct = self.scale_pct.saturating_sub(step_down).max(min_scale);
             self.last_congestion_at = now;
             self.last_adjust_at = now;
         }
@@ -557,7 +565,7 @@ pub async fn start_rtc_session(
         let _ = cursor_rx.borrow_and_update();
         let mut cursor_shape_rx = state_task.cursor_shape_rx.clone();
         let _ = cursor_shape_rx.borrow_and_update();
-        let mut dg_ctrl = DelayGradientController::new(Instant::now());
+        let mut dg_ctrl = DelayGradientController::new(Instant::now(), is_wan);
         let mut last_pli_at: Option<Instant> = None;
         let mut sys_mon = SystemMonitor::new();
         let mut telemetry_tick = tokio::time::interval(Duration::from_millis(1500));
@@ -854,6 +862,7 @@ pub async fn start_rtc_session(
                 Some((local_addr, src, data)) = udp_rx.recv() => {
                     let mut next_pkt = Some((local_addr, src, data));
                     let mut drained = 0u32;
+                    let mut handled_any = false;
                     while let Some((la, s, d)) = next_pkt.take() {
                         if let Ok(contents) = d.as_slice().try_into() {
                             let input = Input::Receive(
@@ -868,30 +877,33 @@ pub async fn start_rtc_session(
                             if let Err(e) = rtc.handle_input(input) {
                                 eprintln!("[RTC] handle_input error: {e}");
                             }
-                            next_timeout = drain_rtc_outputs(
-                                &mut rtc,
-                                &sockets,
-                                &mut video_mid,
-                                &mut video_pt,
-                                &mut audio_mid,
-                                &mut audio_pt,
-                                &mut ctrl_id,
-                                &mut input_id,
-                                &mut connected,
-                                &mut closed,
-                                &mut ice_disconnected_since,
-                                &mut pending_cmds,
-                                &mut pending_cursor,
-                                &mut dg_ctrl,
-                                &mut last_pli_at,
-                                &state_task,
-                            );
+                            handled_any = true;
                         }
                         drained += 1;
                         if closed || drained >= 8 {
                             break;
                         }
                         next_pkt = udp_rx.try_recv().ok();
+                    }
+                    if handled_any && !closed {
+                        next_timeout = drain_rtc_outputs(
+                            &mut rtc,
+                            &sockets,
+                            &mut video_mid,
+                            &mut video_pt,
+                            &mut audio_mid,
+                            &mut audio_pt,
+                            &mut ctrl_id,
+                            &mut input_id,
+                            &mut connected,
+                            &mut closed,
+                            &mut ice_disconnected_since,
+                            &mut pending_cmds,
+                            &mut pending_cursor,
+                            &mut dg_ctrl,
+                            &mut last_pli_at,
+                            &state_task,
+                        );
                     }
                 }
                 res = opus_rx.recv(), if connected && audio_mid.is_some() && audio_pt.is_some() && state_task.audio_controls.rtc_audio_active.load(Ordering::Relaxed) => {
@@ -1128,7 +1140,10 @@ pub async fn start_rtc_session(
                 }
                 res = cursor_rx.changed() => {
                     if res.is_ok() {
-                        pending_cursor = Some(*cursor_rx.borrow_and_update());
+                        let pkt = *cursor_rx.borrow_and_update();
+                        if last_cursor_push.elapsed() >= Duration::from_millis(20) {
+                            pending_cursor = Some(pkt);
+                        }
                     }
                 }
                 _ = cursor_flush.tick(), if pending_cursor.is_some() => {}
@@ -1384,7 +1399,7 @@ mod tests {
     #[test]
     fn test_delay_gradient_controller_backs_off_and_recovers() {
         let t0 = Instant::now();
-        let mut dg = DelayGradientController::new(t0);
+        let mut dg = DelayGradientController::new(t0, true);
         assert_eq!(dg.on_rtt_sample(20, t0), 100);
         assert_eq!(dg.on_rtt_sample(22, t0 + Duration::from_millis(400)), 100);
         // Queue delay spike (>28ms) backs off
@@ -1394,6 +1409,20 @@ mod tests {
         assert_eq!(dg.on_rtt_sample(21, t0 + Duration::from_millis(2000)), 88);
         let recovered = dg.on_rtt_sample(21, t0 + Duration::from_millis(3200));
         assert!(recovered > backed_off && recovered <= 100);
+    }
+
+    #[test]
+    fn test_delay_gradient_lan_tolerates_wifi_jitter() {
+        let t0 = Instant::now();
+        let mut dg = DelayGradientController::new(t0, false);
+        assert_eq!(dg.on_rtt_sample(3, t0), 100);
+        // Normal 2.4 GHz jitter (40-85ms) must NOT slash LAN bitrate
+        assert_eq!(dg.on_rtt_sample(42, t0 + Duration::from_millis(600)), 100);
+        assert_eq!(dg.on_rtt_sample(83, t0 + Duration::from_millis(1200)), 100);
+        // Severe sustained spike (>120ms queue delay AND >=45ms gradient) backs off gently
+        assert_eq!(dg.on_rtt_sample(210, t0 + Duration::from_millis(2000)), 92);
+        // Recovers cleanly under moderate 45ms Wi-Fi RTT
+        assert_eq!(dg.on_rtt_sample(45, t0 + Duration::from_millis(4200)), 97);
     }
 
     #[test]
