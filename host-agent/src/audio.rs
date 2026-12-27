@@ -1,6 +1,6 @@
 use std::ffi::c_void;
 use std::ptr::null_mut;
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -68,7 +68,6 @@ pub struct AudioControls {
     pub mute_laptop: Arc<AtomicBool>,
     pub laptop_muted_by_us: Arc<AtomicBool>,
     pub reinit: Arc<AtomicBool>,
-    pub packet_loss_pct: Arc<AtomicU8>,
 }
 
 impl AudioControls {
@@ -81,16 +80,7 @@ impl AudioControls {
             mute_laptop: Arc::new(AtomicBool::new(false)),
             laptop_muted_by_us: Arc::new(AtomicBool::new(false)),
             reinit: Arc::new(AtomicBool::new(false)),
-            packet_loss_pct: Arc::new(AtomicU8::new(0)),
         }
-    }
-}
-
-pub fn compute_opus_fec_params(loss_pct: u8, ultra_eco: bool) -> (bool, i32) {
-    if ultra_eco || loss_pct >= 2 {
-        (true, (loss_pct as i32).clamp(5, 20))
-    } else {
-        (false, 0)
     }
 }
 
@@ -659,23 +649,17 @@ unsafe fn run_loopback_inner(
                                 app,
                             ) {
                                 Ok(mut enc) => {
-                                    let (use_fec, fec_loss) = compute_opus_fec_params(
-                                        controls.packet_loss_pct.load(Ordering::Relaxed),
-                                        want_mono,
-                                    );
                                     enc.bitrate_bps = target_bps;
                                     enc.complexity = 3;
                                     enc.use_dtx = false;
-                                    enc.use_inband_fec = use_fec;
-                                    enc.packet_loss_perc = fec_loss;
+                                    enc.use_inband_fec = target_ch == 1;
+                                    enc.packet_loss_perc = if target_ch == 1 { 5 } else { 0 };
                                     opus_enc = Some(enc);
                                     opus_enc_channels = target_ch;
                                     println!(
-                                        "[AUDIO] WebRTC Opus 48kHz {}ch ready ({} kbps, FEC={}, loss={}%, c=3)",
+                                        "[AUDIO] WebRTC Opus 48kHz {}ch ready ({} kbps, DTX=off, c=3)",
                                         target_ch,
-                                        target_bps / 1000,
-                                        if use_fec { "on" } else { "off" },
-                                        fec_loss
+                                        target_bps / 1000
                                     );
                                 }
                                 Err(e) => {
@@ -685,14 +669,6 @@ unsafe fn run_loopback_inner(
                             }
                         }
                         if let Some(enc) = opus_enc.as_mut() {
-                            let (use_fec, fec_loss) = compute_opus_fec_params(
-                                controls.packet_loss_pct.load(Ordering::Relaxed),
-                                want_mono,
-                            );
-                            if enc.use_inband_fec != use_fec || enc.packet_loss_perc != fec_loss {
-                                enc.use_inband_fec = use_fec;
-                                enc.packet_loss_perc = fec_loss;
-                            }
                             let enc_input: &[f32] = if want_mono {
                                 for i in 0..OPUS_FRAME_SAMPLES {
                                     mono_48k_frame[i] =
@@ -856,15 +832,5 @@ mod tests {
             .decode(&packet[..len], OPUS_FRAME_SAMPLES, &mut decoded)
             .expect("mono opus decode");
         assert_eq!(frames, OPUS_FRAME_SAMPLES);
-    }
-
-    #[test]
-    fn test_compute_opus_fec_params() {
-        assert_eq!(compute_opus_fec_params(0, false), (false, 0));
-        assert_eq!(compute_opus_fec_params(1, false), (false, 0));
-        assert_eq!(compute_opus_fec_params(2, false), (true, 5));
-        assert_eq!(compute_opus_fec_params(8, false), (true, 8));
-        assert_eq!(compute_opus_fec_params(45, false), (true, 20));
-        assert_eq!(compute_opus_fec_params(0, true), (true, 5));
     }
 }

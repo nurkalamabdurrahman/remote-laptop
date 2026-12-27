@@ -141,6 +141,7 @@ export class WebGLVideoRenderer {
     this.canvas = canvas;
     this.onModeChange = onModeChange;
     this.canvas.addEventListener('webglcontextlost', this.handleContextLost, false);
+    this.canvas.addEventListener('webglcontextrestored', this.handleContextRestored, false);
   }
 
   private ensureContext(): boolean {
@@ -157,8 +158,21 @@ export class WebGLVideoRenderer {
   private handleContextLost = (e: Event): void => {
     e.preventDefault();
     this.contextLost = true;
-    this.supported = false;
+    this.gl = null;
+    this.program = null;
+    this.tex = null;
+    this.vbo = null;
     this.syncVisibility();
+  };
+
+  private handleContextRestored = (): void => {
+    if (this.destroyed) return;
+    this.contextLost = false;
+    this.supported = true;
+    this.syncVisibility();
+    if (this.isActive()) {
+      this.renderOnce();
+    }
   };
 
   private initContext(): void {
@@ -270,6 +284,13 @@ export class WebGLVideoRenderer {
     // Keep underlying <video> at full size behind opaque #screen-gl so Chrome Android
     // never throttles hardware decoding as an occluded/2x2px element.
     this.canvas.style.display = active ? 'block' : 'none';
+    if (active) {
+      if (this.videoEl && this.rvfcId === null && this.rafId === null) {
+        this.startLoops();
+      }
+    } else {
+      this.stopLoops();
+    }
     this.onModeChange?.(active);
   }
 
@@ -281,6 +302,11 @@ export class WebGLVideoRenderer {
     this.videoEl = videoEl;
     this.onVideoFrame = onVideoFrame;
     this.syncVisibility();
+  }
+
+  private startLoops(): void {
+    const videoEl = this.videoEl;
+    if (!videoEl || this.destroyed || this.rvfcId !== null || this.rafId !== null) return;
 
     const v = videoEl as HTMLVideoElement & {
       requestVideoFrameCallback?: (cb: () => void) => number;
@@ -369,6 +395,7 @@ export class WebGLVideoRenderer {
     this.destroyed = true;
     this.stopLoops();
     this.canvas.removeEventListener('webglcontextlost', this.handleContextLost);
+    this.canvas.removeEventListener('webglcontextrestored', this.handleContextRestored);
     if (this.gl) {
       if (this.tex) this.gl.deleteTexture(this.tex);
       if (this.vbo) this.gl.deleteBuffer(this.vbo);

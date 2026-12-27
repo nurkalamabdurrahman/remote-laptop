@@ -69,18 +69,18 @@ pub fn check_autostart_enabled() -> bool {
 
 pub fn configure_autostart(enable: bool) -> Result<String, String> {
     if !enable {
+        if !check_autostart_enabled() {
+            return Ok("Auto-Start Windows sudah nonaktif.".to_owned());
+        }
         let out = std::process::Command::new("schtasks")
             .args(["/Delete", "/TN", AUTOSTART_TASK_NAME, "/F"])
             .creation_flags(CREATE_NO_WINDOW)
             .output()
             .map_err(|e| format!("Gagal menjalankan schtasks: {e}"))?;
-        if out.status.success() {
+        if out.status.success() || !check_autostart_enabled() {
             return Ok("Auto-Start Windows dinonaktifkan.".to_owned());
         }
         let stderr = String::from_utf8_lossy(&out.stderr).trim().to_owned();
-        if stderr.to_ascii_lowercase().contains("cannot find") {
-            return Ok("Auto-Start Windows sudah nonaktif.".to_owned());
-        }
         return Err(if stderr.is_empty() {
             "Gagal menghapus tugas Auto-Start.".to_owned()
         } else {

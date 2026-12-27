@@ -21,7 +21,7 @@ import { RtcRemoteClient, type SmoothMode } from './rtcClient';
 import { TouchpadController } from './touchpad';
 import { WebGLVideoRenderer, type SharpnessMode } from './webglRenderer';
 
-const APP_VERSION = '1.7.0';
+const APP_VERSION = '1.7.4';
 const TOKEN_KEY = 'remote_laptop_rust_token_v1';
 const DEVICE_ID_KEY = 'remote_laptop_device_id_v1';
 const THEME_KEY = 'remote_laptop_theme_v1';
@@ -453,11 +453,11 @@ function bootRemote(secret: string): void {
             <div class="choice-grid-2">
               <button class="btn choice-card" data-smooth="smooth" type="button">
                 <span class="choice-title">Halus / Film</span>
-                <span class="choice-sub">Minim patah (35–55ms)</span>
+                <span class="choice-sub">Minim patah (20–40ms)</span>
               </button>
               <button class="btn choice-card" data-smooth="responsive" type="button">
                 <span class="choice-title">Responsif / Kerja</span>
-                <span class="choice-sub">Input kilat (15–25ms)</span>
+                <span class="choice-sub">Input kilat (0–15ms)</span>
               </button>
             </div>
           </div>
@@ -1621,6 +1621,12 @@ function bootRemote(secret: string): void {
     if (document.visibilityState === 'visible') {
       void acquireWakeLock();
       reconnectImmediately();
+      const ts = Math.floor(performance.now()) >>> 0;
+      if (rtcClient && rtcClient.isControlOpen()) {
+        rtcClient.sendControl(encodeRttPing(ts, lastRttMs));
+      } else if (ws && ws.readyState === WebSocket.OPEN) {
+        ws.send(encodeRttPing(ts, lastRttMs));
+      }
     }
     syncStreamState();
   };
@@ -1800,6 +1806,9 @@ function bootRemote(secret: string): void {
   };
 
   document.getElementById('btn-logout')?.addEventListener('click', () => {
+    if (audioEnabled || muteLaptop) {
+      sendControlBinary(encodeAudioConfig(false));
+    }
     cleanup();
     saveSecret('');
     clearCookieAuth();

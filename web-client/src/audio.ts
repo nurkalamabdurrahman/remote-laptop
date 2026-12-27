@@ -206,11 +206,15 @@ export class AudioPlayer {
     this.onMediaPause = opts?.onMediaPause;
   }
 
-  private syncPrebufferConfig(): void {
-    const effective = Math.min(
+  private effectivePrebuffer(): number {
+    return Math.min(
       9600,
       Math.max(2400, this.basePrebuffer + Math.round(this.lipSyncMs * 24))
     );
+  }
+
+  private syncPrebufferConfig(): void {
+    const effective = this.effectivePrebuffer();
     this.prebufferSamples = Math.max(this.prebufferSamples, effective);
     this.resumeTarget = Math.min(this.prebufferSamples, 2400);
     this.workletNode?.port.postMessage({ type: 'config', prebuffer: effective });
@@ -223,10 +227,7 @@ export class AudioPlayer {
 
   public setLipSyncOffsetMs(ms: number): void {
     this.lipSyncMs = Math.max(-100, Math.min(100, Math.round(Number.isFinite(ms) ? ms : 0)));
-    const effective = Math.min(
-      9600,
-      Math.max(2400, this.basePrebuffer + Math.round(this.lipSyncMs * 24))
-    );
+    const effective = this.effectivePrebuffer();
     this.prebufferSamples = effective;
     this.resumeTarget = Math.min(effective, 2400);
     this.workletNode?.port.postMessage({ type: 'config', prebuffer: effective });
@@ -313,13 +314,13 @@ export class AudioPlayer {
             this.workletUrl = URL.createObjectURL(blob);
           }
           await this.ctx.audioWorklet.addModule(this.workletUrl);
-          if (!this.ctx) return;
+          if (!this.ctx || !this.enabled) return;
           const node = new AudioWorkletNode(this.ctx, 'remote-audio-ring', {
             numberOfInputs: 0,
             numberOfOutputs: 1,
             outputChannelCount: [1],
           });
-          node.port.postMessage({ type: 'config', prebuffer: this.basePrebuffer });
+          node.port.postMessage({ type: 'config', prebuffer: this.effectivePrebuffer() });
           // Connect directly to native hardware output (bypasses glitchy WebRTC MediaStream FIFO on Android)
           node.connect(this.ctx.destination);
           this.workletNode = node;
@@ -455,10 +456,12 @@ export class AudioPlayer {
     this.buffering = true;
     this.hadUnderrun = false;
     this.cleanFrames = 0;
-    this.prebufferSamples = this.basePrebuffer;
-    this.resumeTarget = Math.min(this.prebufferSamples, 2400);
+    const effective = this.effectivePrebuffer();
+    this.prebufferSamples = effective;
+    this.resumeTarget = Math.min(effective, 2400);
     this.fadeIn = 0;
     this.pendingChunks = [];
+    this.workletNode?.port.postMessage({ type: 'config', prebuffer: effective });
     this.workletNode?.port.postMessage({ type: 'reset' });
   }
 

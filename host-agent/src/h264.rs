@@ -23,10 +23,8 @@ use windows::Win32::Graphics::Dxgi::Common::{
 use windows::Win32::Media::MediaFoundation::{
     eAVEncCommonRateControlMode_CBR, eAVEncCommonRateControlMode_PeakConstrainedVBR,
     CODECAPI_AVEncCommonBufferSize, CODECAPI_AVEncCommonMaxBitRate,
-    CODECAPI_AVEncCommonMeanBitRate, CODECAPI_AVEncCommonMinBitRate,
-    CODECAPI_AVEncCommonQualityVsSpeed, CODECAPI_AVEncH264CABACEnable,
-    CODECAPI_AVEncVideoGradualIntraRefresh, CODECAPI_AVEncVideoMaxNumRefFrame,
-    CODECAPI_AVEncVideoMaxQP, CODECAPI_AVEncVideoMinQP, ICodecAPI,
+    CODECAPI_AVEncCommonMeanBitRate, CODECAPI_AVEncCommonQualityVsSpeed,
+    CODECAPI_AVEncH264CABACEnable, CODECAPI_AVEncVideoMaxNumRefFrame, ICodecAPI,
     IMFAttributes, IMFDXGIDeviceManager, IMFMediaBuffer, IMFMediaEventGenerator, IMFMediaType,
     IMFSample, IMFTransform, MFCreateDXGIDeviceManager, MFCreateDXGISurfaceBuffer,
     MFCreateMediaType, MFCreateMemoryBuffer, MFCreateSample, MFShutdown, MFStartup, MFTEnumEx,
@@ -64,16 +62,6 @@ const NV12_RING_SIZE: usize = 4;
 
 fn pack_u32_pair(hi: u32, lo: u32) -> u64 {
     ((hi as u64) << 32) | (lo as u64)
-}
-
-pub fn compute_qp_bounds(bitrate: u32) -> (u32, u32) {
-    if bitrate >= 2_000_000 {
-        (16, 36)
-    } else if bitrate >= 800_000 {
-        (18, 40)
-    } else {
-        (22, 44)
-    }
 }
 
 pub fn bgra_to_nv12(bgra: &[u8], w: u32, h: u32, nv12_out: &mut Vec<u8>) {
@@ -636,19 +624,10 @@ impl MfH264Encoder {
                     );
                 }
                 let _ = api.SetValue(&CODECAPI_AV_ENC_MPV_GOP_SIZE, &VARIANT::from(fps * 10));
-                let min_bitrate = (bitrate / 4).max(150_000);
                 let max_bitrate = ((bitrate as u64 * 125) / 100).clamp(350_000, 14_000_000) as u32;
                 let vbv_bytes = (bitrate / 16).clamp(32_000, 512_000);
-                let (min_qp, max_qp) = compute_qp_bounds(bitrate);
-                let _ = api.SetValue(&CODECAPI_AVEncCommonMinBitRate, &VARIANT::from(min_bitrate));
                 let _ = api.SetValue(&CODECAPI_AVEncCommonMaxBitRate, &VARIANT::from(max_bitrate));
                 let _ = api.SetValue(&CODECAPI_AVEncCommonBufferSize, &VARIANT::from(vbv_bytes));
-                let _ = api.SetValue(&CODECAPI_AVEncVideoMinQP, &VARIANT::from(min_qp));
-                let _ = api.SetValue(&CODECAPI_AVEncVideoMaxQP, &VARIANT::from(max_qp));
-                let _ = api.SetValue(
-                    &CODECAPI_AVEncVideoGradualIntraRefresh,
-                    &VARIANT::from(fps.clamp(15, 60)),
-                );
                 let _ = api.SetValue(&CODECAPI_AVEncVideoMaxNumRefFrame, &VARIANT::from(1u32));
                 let _ = api.SetValue(&CODECAPI_AVEncH264CABACEnable, &VARIANT::from(true));
             }
@@ -722,6 +701,10 @@ impl MfH264Encoder {
         self.last_nv12_tex.is_some()
     }
 
+    pub fn is_async(&self) -> bool {
+        self.events.is_some()
+    }
+
     pub fn pop_pending_output(&mut self) -> Option<(Vec<u8>, bool)> {
         self.pending_outputs.pop_front()
     }
@@ -737,14 +720,9 @@ impl MfH264Encoder {
         };
         if ok {
             self.bitrate = clamped;
-            let min_bitrate = (clamped / 4).max(150_000);
             let max_bitrate = ((clamped as u64 * 125) / 100).clamp(350_000, 14_000_000) as u32;
-            let (min_qp, max_qp) = compute_qp_bounds(clamped);
             unsafe {
-                let _ = api.SetValue(&CODECAPI_AVEncCommonMinBitRate, &VARIANT::from(min_bitrate));
                 let _ = api.SetValue(&CODECAPI_AVEncCommonMaxBitRate, &VARIANT::from(max_bitrate));
-                let _ = api.SetValue(&CODECAPI_AVEncVideoMinQP, &VARIANT::from(min_qp));
-                let _ = api.SetValue(&CODECAPI_AVEncVideoMaxQP, &VARIANT::from(max_qp));
             }
         }
         ok
@@ -1240,12 +1218,7 @@ mod tests {
     }
 
     #[test]
-    fn test_compute_qp_bounds_and_bt709_nv12() {
-        assert_eq!(compute_qp_bounds(4_500_000), (16, 36));
-        assert_eq!(compute_qp_bounds(2_000_000), (16, 36));
-        assert_eq!(compute_qp_bounds(950_000), (18, 40));
-        assert_eq!(compute_qp_bounds(420_000), (22, 44));
-
+    fn test_bt709_nv12_green_luma() {
         // Pure green (R=0, G=255, B=0) in BGRA -> BT.709 Studio Y ≈ 172 (vs BT.601 ≈ 144)
         let mut bgra = vec![0u8; 4 * 4 * 4];
         for px in bgra.chunks_exact_mut(4) {

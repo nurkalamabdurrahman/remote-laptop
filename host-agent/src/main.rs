@@ -133,6 +133,7 @@ struct AppState {
     bytes_sent: Arc<AtomicU64>,
     active_session_ctrl: Arc<Mutex<Option<ActiveSession>>>,
     next_session_id: Arc<AtomicU64>,
+    session_gen_tx: watch::Sender<u64>,
     controls: StreamControls,
     frame_rx: watch::Receiver<Arc<Vec<u8>>>,
     cursor_rx: watch::Receiver<[u8; 5]>,
@@ -148,6 +149,7 @@ struct AppState {
 }
 
 fn cancel_active_session(state: &AppState) -> bool {
+    let _ = state.session_gen_tx.send_modify(|g| *g = g.wrapping_add(1));
     let tx = {
         let Ok(mut guard) = state.active_session_ctrl.lock() else {
             return false;
@@ -2096,10 +2098,17 @@ async fn handle_input_socket(socket: WebSocket, state: AppState) {
     let mut last_client_msg = Instant::now();
     let mut heartbeat_check = tokio::time::interval(Duration::from_secs(10));
     let mut cursor_flush = tokio::time::interval(Duration::from_millis(12));
+    let mut cancel_gen = state.session_gen_tx.subscribe();
+    let _ = cancel_gen.borrow_and_update();
 
     loop {
         tokio::select! {
             biased;
+            _ = cancel_gen.changed() => {
+                let _ = ws_tx.send(Message::Close(None)).await;
+                let _ = ws_tx.close().await;
+                break;
+            }
             msg = ws_rx.next() => {
                 match msg {
                     Some(Ok(Message::Binary(bytes))) => {
@@ -2291,10 +2300,17 @@ async fn handle_audio_socket(socket: WebSocket, state: AppState) {
     let mut audio_rx = state.audio_tx.subscribe();
     let mut last_client_msg = Instant::now();
     let mut heartbeat_check = tokio::time::interval(Duration::from_secs(10));
+    let mut cancel_gen = state.session_gen_tx.subscribe();
+    let _ = cancel_gen.borrow_and_update();
 
     loop {
         tokio::select! {
             biased;
+            _ = cancel_gen.changed() => {
+                let _ = ws_tx.send(Message::Close(None)).await;
+                let _ = ws_tx.close().await;
+                break;
+            }
             msg = ws_rx.next() => {
                 match msg {
                     Some(Ok(Message::Binary(bytes))) => {
@@ -2930,6 +2946,7 @@ async fn main() {
         bytes_sent: Arc::new(AtomicU64::new(0)),
         active_session_ctrl: Arc::new(Mutex::new(None)),
         next_session_id: Arc::new(AtomicU64::new(1)),
+        session_gen_tx: watch::channel(0u64).0,
         controls,
         frame_rx: screen_ch.frame_rx,
         cursor_rx: screen_ch.cursor_rx,

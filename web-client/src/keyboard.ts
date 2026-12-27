@@ -110,6 +110,7 @@ export class KeyboardController {
     });
 
     this.dock.querySelector('#kb-win-d')?.addEventListener('click', () => {
+      if (this.stickyMods.size > 0) this.releaseAllSticky();
       this.sendBinary(encodeVkKey(VK.LWIN, ACTION.DOWN));
       this.sendBinary(encodeVkKey(0x44, ACTION.DOWN));
       this.sendBinary(encodeVkKey(0x44, ACTION.UP));
@@ -122,6 +123,10 @@ export class KeyboardController {
     });
 
     this.dock.querySelector('#kb-enter')?.addEventListener('click', () => {
+      if (this.composing) {
+        this.composing = false;
+        this.skipNextCompositionEnd = true;
+      }
       this.sendVkWithModifiers(VK.RETURN);
       this.resetBuffer();
     });
@@ -151,6 +156,8 @@ export class KeyboardController {
 
   public close(): void {
     this.open = false;
+    this.composing = false;
+    this.skipNextCompositionEnd = false;
     this.clearSyncTimers();
     this.dock.classList.remove('open');
     this.dock.style.bottom = '0px';

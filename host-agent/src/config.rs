@@ -360,6 +360,50 @@ pub fn extract_login_url(output: &str) -> Option<String> {
     None
 }
 
+pub(crate) fn extract_tailscale_backend_state(json: &str) -> Option<String> {
+    let key = "\"BackendState\"";
+    let idx = json.find(key)?;
+    let rest = &json[idx + key.len()..];
+    let colon = rest.find(':')?;
+    let after_colon = &rest[colon + 1..];
+    let q1 = after_colon.find('"')?;
+    let val_rest = &after_colon[q1 + 1..];
+    let q2 = val_rest.find('"')?;
+    Some(val_rest[..q2].trim().to_owned())
+}
+
+fn query_tailscale_backend_state(exe: &Path) -> Option<String> {
+    let out = std::process::Command::new(exe)
+        .args(["status", "--json"])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .ok()?;
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    extract_tailscale_backend_state(&stdout)
+}
+
+fn ensure_tailscale_gui_running(ts_exe: &Path) {
+    let ipn = ts_exe.with_file_name("tailscale-ipn.exe");
+    if !ipn.exists() {
+        return;
+    }
+    let sysroot = env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_owned());
+    let tasklist = PathBuf::from(sysroot).join("System32").join("tasklist.exe");
+    let already_running = std::process::Command::new(tasklist)
+        .args(["/FI", "IMAGENAME eq tailscale-ipn.exe", "/NH"])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .map(|o| {
+            String::from_utf8_lossy(&o.stdout)
+                .to_ascii_lowercase()
+                .contains("tailscale-ipn.exe")
+        })
+        .unwrap_or(false);
+    if !already_running {
+        let _ = std::process::Command::new(ipn).spawn();
+    }
+}
+
 pub fn configure_tailscale(enable: bool) -> Result<String, (String, Option<String>)> {
     let Some(exe) = find_tailscale_exe() else {
         return Err((
@@ -367,6 +411,26 @@ pub fn configure_tailscale(enable: bool) -> Result<String, (String, Option<Strin
             None,
         ));
     };
+
+    if enable {
+        let mut st = query_tailscale_backend_state(&exe);
+        if st.is_none() || st.as_deref() == Some("NoState") {
+            ensure_tailscale_gui_running(&exe);
+            for _ in 0..15 {
+                std::thread::sleep(std::time::Duration::from_millis(400));
+                st = query_tailscale_backend_state(&exe);
+                if matches!(
+                    st.as_deref(),
+                    Some(s) if !s.is_empty() && s != "NoState"
+                ) {
+                    break;
+                }
+            }
+        }
+        if st.as_deref() == Some("Running") {
+            return Ok("Tailscale diaktifkan".to_owned());
+        }
+    }
 
     let args: &[&str] = if enable { &["up", "--timeout=12s"] } else { &["down"] };
     let out = std::process::Command::new(&exe)
@@ -391,7 +455,20 @@ pub fn configure_tailscale(enable: bool) -> Result<String, (String, Option<Strin
         } else {
             None
         };
-        let msg = if combined.is_empty() {
+        let lower = combined.to_ascii_lowercase();
+        let after_state = if enable {
+            query_tailscale_backend_state(&exe)
+        } else {
+            None
+        };
+        let msg = if enable
+            && (after_state.as_deref() == Some("NoState")
+                || lower.contains("nostate")
+                || lower.contains("access is denied"))
+        {
+            "Tailscale masih belum siap (NoState). Buka ikon Tailscale di System Tray Windows untuk inisialisasi/login, atau jalankan Host sebagai Administrator."
+                .to_owned()
+        } else if combined.is_empty() {
             if enable {
                 "Gagal mengaktifkan Tailscale".to_owned()
             } else {
@@ -485,9 +562,7 @@ pub fn append_app_log(msg: &str) {
     }
 }
 
-pub fn save_env_key(key: &str, value: &str) {
-    let env_path = app_data_dir().join(".env");
-    let existing = fs::read_to_string(&env_path).unwrap_or_default();
+fn upsert_env_content(existing: &str, key: &str, value: &str) -> String {
     let prefix = format!("{key}=");
     let mut next = String::new();
     let mut replaced = false;
@@ -503,7 +578,23 @@ pub fn save_env_key(key: &str, value: &str) {
     if !replaced {
         next.push_str(&format!("{key}={value}\n"));
     }
-    let _ = fs::write(&env_path, next);
+    next
+}
+
+pub fn save_env_key(key: &str, value: &str) {
+    let dir = app_data_dir();
+    let env_path = dir.join(".env");
+    let tmp_path = dir.join(".env.tmp");
+    let existing = fs::read_to_string(&env_path).unwrap_or_default();
+    let next = upsert_env_content(&existing, key, value);
+    if fs::write(&tmp_path, &next).is_ok() {
+        if fs::rename(&tmp_path, &env_path).is_err() {
+            let _ = fs::remove_file(&tmp_path);
+            let _ = fs::write(&env_path, &next);
+        }
+    } else {
+        let _ = fs::write(&env_path, &next);
+    }
 }
 
 pub fn save_env_token(token: &str) {
@@ -910,6 +1001,15 @@ mod tests {
     }
 
     #[test]
+    fn test_upsert_env_content_preserves_other_keys() {
+        let orig = "AUTH_TOKEN=abc123\nSESSION_PIN=123456\n";
+        let updated = upsert_env_content(orig, "SESSION_PIN", "654321");
+        assert_eq!(updated, "AUTH_TOKEN=abc123\nSESSION_PIN=654321\n");
+        let appended = upsert_env_content(updated.as_str(), "PORT", "8080");
+        assert_eq!(appended, "AUTH_TOKEN=abc123\nSESSION_PIN=654321\nPORT=8080\n");
+    }
+
+    #[test]
     fn test_extract_login_url() {
         let sample = "To authenticate, visit:\n\n\thttps://login.tailscale.com/a/abc123def\n";
         assert_eq!(
@@ -917,6 +1017,20 @@ mod tests {
             Some("https://login.tailscale.com/a/abc123def")
         );
         assert_eq!(extract_login_url("Tailscale is running."), None);
+    }
+
+    #[test]
+    fn test_extract_tailscale_backend_state() {
+        let sample = "{\n  \"BackendState\": \"NoState\",\n  \"Self\": {}\n}";
+        assert_eq!(
+            extract_tailscale_backend_state(sample).as_deref(),
+            Some("NoState")
+        );
+        assert_eq!(
+            extract_tailscale_backend_state("{\"BackendState\":\"Running\"}").as_deref(),
+            Some("Running")
+        );
+        assert_eq!(extract_tailscale_backend_state("{}"), None);
     }
 
     #[test]

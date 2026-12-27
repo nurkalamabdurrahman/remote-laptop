@@ -94,7 +94,7 @@ export function bootHostConsole(app: HTMLElement): void {
       <div class="gate-frame">
         <header class="gate-header">
           <div style="display: flex; align-items: center; gap: 10px; flex-wrap: wrap;">
-            <div class="mono gate-title" id="gate-title">REMOTE.LAPTOP · v1.7.0</div>
+            <div class="mono gate-title" id="gate-title">REMOTE.LAPTOP · v1.7.4</div>
             <span class="pill" id="host-summary-pill">Siap dihubungkan</span>
           </div>
           <button class="btn gate-rotate-btn" id="btn-rotate" type="button">↻ Ganti PIN</button>
@@ -256,6 +256,19 @@ export function bootHostConsole(app: HTMLElement): void {
     tabInternet.classList.toggle('btn-invert', activeTab === 'internet');
   };
 
+  let netCtrlBusy = false;
+  const runAction = async (btn: HTMLButtonElement | null, url: string) => {
+    if (btn?.disabled) return;
+    if (btn) btn.disabled = true;
+    try {
+      await fetch(url, { method: 'POST' });
+    } catch {}
+    finally {
+      await refreshInfo();
+      if (btn) btn.disabled = btn === btnRotate ? Boolean(latestInfo?.active_session) : false;
+    }
+  };
+
   const renderState = (info: HostInfo) => {
     latestInfo = info;
     if (!tabInitializedFromMode) {
@@ -310,11 +323,15 @@ export function bootHostConsole(app: HTMLElement): void {
     } else if (info.tailscale_ips.length > 0) {
       tsStatePill.textContent = `Aktif (${info.tailscale_ips[0]})`;
       tsStatePill.className = 'pill live';
+      btnTsOn.disabled = netCtrlBusy;
+      btnTsOff.disabled = netCtrlBusy;
       btnTsOn.classList.add('btn-invert');
       btnTsOff.classList.remove('btn-accent');
     } else {
       tsStatePill.textContent = 'Mati';
       tsStatePill.className = 'pill warn';
+      btnTsOn.disabled = netCtrlBusy;
+      btnTsOff.disabled = netCtrlBusy;
       btnTsOn.classList.remove('btn-invert');
       btnTsOff.classList.add('btn-accent');
     }
@@ -470,13 +487,13 @@ export function bootHostConsole(app: HTMLElement): void {
           <button class="btn btn-xs btn-accent" data-deny="${esc(req.id)}" type="button">Tolak</button>
         </div>
       `;
-      card.querySelector('[data-approve]')?.addEventListener('click', async () => {
-        await fetch(`/api/approve?id=${encodeURIComponent(req.id)}`, { method: 'POST' });
-        await refreshInfo();
+      const approveBtn = card.querySelector('[data-approve]') as HTMLButtonElement | null;
+      approveBtn?.addEventListener('click', () => {
+        void runAction(approveBtn, `/api/approve?id=${encodeURIComponent(req.id)}`);
       });
-      card.querySelector('[data-deny]')?.addEventListener('click', async () => {
-        await fetch(`/api/deny?id=${encodeURIComponent(req.id)}`, { method: 'POST' });
-        await refreshInfo();
+      const denyBtn = card.querySelector('[data-deny]') as HTMLButtonElement | null;
+      denyBtn?.addEventListener('click', () => {
+        void runAction(denyBtn, `/api/deny?id=${encodeURIComponent(req.id)}`);
       });
       pendingListEl.appendChild(card);
     });
@@ -496,9 +513,9 @@ export function bootHostConsole(app: HTMLElement): void {
         </div>
         <button class="btn btn-xs btn-accent" id="btn-kick-active" type="button">Putuskan</button>
       `;
-      card.querySelector('#btn-kick-active')?.addEventListener('click', async () => {
-        await fetch('/api/disconnect', { method: 'POST' });
-        await refreshInfo();
+      const kickBtn = card.querySelector('#btn-kick-active') as HTMLButtonElement | null;
+      kickBtn?.addEventListener('click', () => {
+        void runAction(kickBtn, '/api/disconnect');
       });
       connectedListEl.appendChild(card);
     } else {
@@ -522,9 +539,9 @@ export function bootHostConsole(app: HTMLElement): void {
           </div>
           <button class="btn btn-xs btn-accent" data-revoke="${esc(dev.id)}" type="button">Hapus</button>
         `;
-        card.querySelector('[data-revoke]')?.addEventListener('click', async () => {
-          await fetch(`/api/revoke-device?id=${encodeURIComponent(dev.id)}`, { method: 'POST' });
-          await refreshInfo();
+        const revokeBtn = card.querySelector('[data-revoke]') as HTMLButtonElement | null;
+        revokeBtn?.addEventListener('click', () => {
+          void runAction(revokeBtn, `/api/revoke-device?id=${encodeURIComponent(dev.id)}`);
         });
         trustedListEl.appendChild(card);
       });
@@ -548,14 +565,13 @@ export function bootHostConsole(app: HTMLElement): void {
     if (latestInfo) renderState(latestInfo);
   });
 
-  document.getElementById('btn-rotate')?.addEventListener('click', async () => {
-    await fetch('/api/rotate-token', { method: 'POST' });
-    await refreshInfo();
+  btnRotate.addEventListener('click', () => {
+    void runAction(btnRotate, '/api/rotate-token');
   });
 
-  document.getElementById('btn-revoke-all')?.addEventListener('click', async () => {
-    await fetch('/api/revoke-all', { method: 'POST' });
-    await refreshInfo();
+  const btnRevokeAll = document.getElementById('btn-revoke-all') as HTMLButtonElement | null;
+  btnRevokeAll?.addEventListener('click', () => {
+    void runAction(btnRevokeAll, '/api/revoke-all');
   });
 
   btnCopy.addEventListener('click', async () => {
@@ -595,42 +611,49 @@ export function bootHostConsole(app: HTMLElement): void {
 
   document.getElementById('btn-refresh')?.addEventListener('click', () => void refreshInfo(true));
 
-  polAuto.addEventListener('click', async () => {
-    await fetch('/api/policy?policy=auto', { method: 'POST' });
-    await refreshInfo();
+  polAuto.addEventListener('click', () => {
+    void runAction(polAuto as HTMLButtonElement, '/api/policy?policy=auto');
   });
-  polManual.addEventListener('click', async () => {
-    await fetch('/api/policy?policy=manual', { method: 'POST' });
-    await refreshInfo();
+  polManual.addEventListener('click', () => {
+    void runAction(polManual as HTMLButtonElement, '/api/policy?policy=manual');
   });
 
-  permScreen.addEventListener('click', async () => {
+  permScreen.addEventListener('click', () => {
     if (!latestInfo) return;
-    await fetch(`/api/permissions?screen=${latestInfo.permissions.screen ? 0 : 1}`, { method: 'POST' });
-    await refreshInfo();
+    void runAction(
+      permScreen as HTMLButtonElement,
+      `/api/permissions?screen=${latestInfo.permissions.screen ? 0 : 1}`
+    );
   });
-  permMouse.addEventListener('click', async () => {
+  permMouse.addEventListener('click', () => {
     if (!latestInfo) return;
-    await fetch(`/api/permissions?mouse=${latestInfo.permissions.mouse ? 0 : 1}`, { method: 'POST' });
-    await refreshInfo();
+    void runAction(
+      permMouse as HTMLButtonElement,
+      `/api/permissions?mouse=${latestInfo.permissions.mouse ? 0 : 1}`
+    );
   });
-  permKb.addEventListener('click', async () => {
+  permKb.addEventListener('click', () => {
     if (!latestInfo) return;
-    await fetch(`/api/permissions?keyboard=${latestInfo.permissions.keyboard ? 0 : 1}`, { method: 'POST' });
-    await refreshInfo();
+    void runAction(
+      permKb as HTMLButtonElement,
+      `/api/permissions?keyboard=${latestInfo.permissions.keyboard ? 0 : 1}`
+    );
   });
-  permEco.addEventListener('click', async () => {
+  permEco.addEventListener('click', () => {
     if (!latestInfo) return;
-    await fetch(`/api/permissions?eco=${latestInfo.permissions.eco ? 0 : 1}`, { method: 'POST' });
-    await refreshInfo();
+    void runAction(
+      permEco as HTMLButtonElement,
+      `/api/permissions?eco=${latestInfo.permissions.eco ? 0 : 1}`
+    );
   });
-  permAwake.addEventListener('click', async () => {
+  permAwake.addEventListener('click', () => {
     if (!latestInfo) return;
-    await fetch(`/api/permissions?awake=${latestInfo.permissions.awake ? 0 : 1}`, { method: 'POST' });
-    await refreshInfo();
+    void runAction(
+      permAwake as HTMLButtonElement,
+      `/api/permissions?awake=${latestInfo.permissions.awake ? 0 : 1}`
+    );
   });
 
-  let netCtrlBusy = false;
   const runNetControl = async (endpoint: string, busyLabel: string) => {
     if (netCtrlBusy) return;
     netCtrlBusy = true;

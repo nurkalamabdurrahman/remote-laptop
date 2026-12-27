@@ -17,8 +17,7 @@ use windows::Win32::Graphics::Direct3D11::{
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Dxgi::{
     IDXGIDevice, IDXGIOutput1, IDXGIOutputDuplication, IDXGIResource, DXGI_ERROR_ACCESS_LOST,
-    DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO, DXGI_OUTDUPL_MOVE_RECT,
-    DXGI_OUTDUPL_POINTER_SHAPE_INFO,
+    DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO, DXGI_OUTDUPL_POINTER_SHAPE_INFO,
     DXGI_OUTDUPL_POINTER_SHAPE_TYPE_COLOR, DXGI_OUTDUPL_POINTER_SHAPE_TYPE_MASKED_COLOR,
     DXGI_OUTDUPL_POINTER_SHAPE_TYPE_MONOCHROME,
 };
@@ -51,6 +50,15 @@ pub fn compute_adaptive_fps_cap(encode_ewma_ms: f32) -> u8 {
         return 60;
     }
     ((900.0 / encode_ewma_ms).floor() as u32).clamp(15, 60) as u8
+}
+
+pub fn fold_encode_ewma(prev_ms: f32, sample_us: u32) -> f32 {
+    let sample_ms = ((sample_us as f32) / 1000.0).min(45.0);
+    prev_ms * 0.70 + sample_ms * 0.30
+}
+
+pub fn should_schedule_async_flush(is_async: bool, encode_ok: bool) -> bool {
+    is_async && encode_ok
 }
 
 pub fn compute_target_bitrate(base_br: u32, min_br: u32, bwe_now: u32, bwe_scale_pct: u8) -> u32 {
@@ -95,6 +103,7 @@ pub struct StreamControls {
     pub bwe_scale_pct: Arc<AtomicU8>,
     pub last_blt_us: Arc<AtomicU32>,
     pub last_encode_us: Arc<AtomicU32>,
+    pub encode_seq: Arc<AtomicU32>,
     pub last_bitrate_kbps: Arc<AtomicU16>,
     pub max_client_w: Arc<AtomicU16>,
     pub max_client_h: Arc<AtomicU16>,
@@ -121,6 +130,7 @@ impl StreamControls {
             bwe_scale_pct: Arc::new(AtomicU8::new(100)),
             last_blt_us: Arc::new(AtomicU32::new(0)),
             last_encode_us: Arc::new(AtomicU32::new(0)),
+            encode_seq: Arc::new(AtomicU32::new(0)),
             last_bitrate_kbps: Arc::new(AtomicU16::new(0)),
             max_client_w: Arc::new(AtomicU16::new(0)),
             max_client_h: Arc::new(AtomicU16::new(0)),
@@ -476,50 +486,8 @@ impl DxgiCapturer {
             self.width = w;
             self.height = h;
 
-            let mut dirty_area_pct: u8 = if need_keyframe { 100 } else { 50 };
-            let mut dirty_bbox: Option<(u32, u32, u32, u32)> = None;
-            if !need_keyframe && frame_info.TotalMetadataBufferSize > 0 {
-                let mut move_rects = [DXGI_OUTDUPL_MOVE_RECT::default(); 16];
-                let mut move_req_bytes: u32 = 0;
-                let move_buf_bytes = (move_rects.len() * size_of::<DXGI_OUTDUPL_MOVE_RECT>()) as u32;
-                let move_count = if self
-                    .duplication
-                    .GetFrameMoveRects(
-                        move_buf_bytes,
-                        move_rects.as_mut_ptr(),
-                        &mut move_req_bytes,
-                    )
-                    .is_ok()
-                {
-                    ((move_req_bytes as usize) / size_of::<DXGI_OUTDUPL_MOVE_RECT>())
-                        .min(move_rects.len())
-                } else {
-                    1
-                };
-
-                let mut rects = [RECT::default(); 32];
-                let mut req_bytes: u32 = 0;
-                let buf_bytes = (rects.len() * size_of::<RECT>()) as u32;
-                if self
-                    .duplication
-                    .GetFrameDirtyRects(buf_bytes, rects.as_mut_ptr(), &mut req_bytes)
-                    .is_ok()
-                {
-                    let count = ((req_bytes as usize) / size_of::<RECT>()).min(rects.len());
-                    match summarize_dxgi_dirty_rects(&rects[..count], move_count, w, h) {
-                        None => {
-                            // Zero pixel changes and zero move rects: skip GPU Blt + encode completely
-                            drop(tex);
-                            let _ = self.duplication.ReleaseFrame();
-                            return Ok(None);
-                        }
-                        Some((pct, bbox)) => {
-                            dirty_area_pct = pct;
-                            dirty_bbox = bbox;
-                        }
-                    }
-                }
-            }
+            let dirty_area_pct: u8 = if need_keyframe { 100 } else { 50 };
+            let dirty_bbox: Option<(u32, u32, u32, u32)> = None;
 
             let out = f(&self.device, &self.context, &tex, w, h);
             drop(tex);
@@ -591,24 +559,6 @@ impl DxgiCapturer {
                 && prev_scaled.len() == total
                 && frame_info.TotalMetadataBufferSize > 0
             {
-                let mut move_rects = [DXGI_OUTDUPL_MOVE_RECT::default(); 16];
-                let mut move_req_bytes: u32 = 0;
-                let move_buf_bytes = (move_rects.len() * size_of::<DXGI_OUTDUPL_MOVE_RECT>()) as u32;
-                let move_count = if self
-                    .duplication
-                    .GetFrameMoveRects(
-                        move_buf_bytes,
-                        move_rects.as_mut_ptr(),
-                        &mut move_req_bytes,
-                    )
-                    .is_ok()
-                {
-                    ((move_req_bytes as usize) / size_of::<DXGI_OUTDUPL_MOVE_RECT>())
-                        .min(move_rects.len())
-                } else {
-                    1
-                };
-
                 let mut rects = [RECT::default(); 32];
                 let mut req_bytes: u32 = 0;
                 let buf_bytes = (rects.len() * size_of::<RECT>()) as u32;
@@ -619,12 +569,6 @@ impl DxgiCapturer {
                 {
                     let count =
                         ((req_bytes as usize) / size_of::<RECT>()).min(rects.len());
-                    if summarize_dxgi_dirty_rects(&rects[..count], move_count, src_w, src_h).is_none()
-                    {
-                        drop(tex);
-                        let _ = self.duplication.ReleaseFrame();
-                        return Ok(None);
-                    }
                     if count > 0 {
                         let mut area: u64 = 0;
                         let mut min_sy = src_h as i32;
@@ -861,46 +805,6 @@ fn capture_gdi_scaled_bgra(
             downscale_bgra_into(full_scratch, w, h, scale_pct, out_scaled, x_lut, lut_dims);
         Some((w, h, dst_w, dst_h))
     }
-}
-
-pub fn summarize_dxgi_dirty_rects(
-    rects: &[RECT],
-    move_count: usize,
-    w: u32,
-    h: u32,
-) -> Option<(u8, Option<(u32, u32, u32, u32)>)> {
-    let mut area: u64 = 0;
-    let mut min_x = w;
-    let mut min_y = h;
-    let mut max_x = 0u32;
-    let mut max_y = 0u32;
-    for r in rects {
-        let lx = r.left.max(0) as u32;
-        let ty = r.top.max(0) as u32;
-        let rx = (r.right.max(0) as u32).min(w);
-        let by = (r.bottom.max(0) as u32).min(h);
-        if rx > lx && by > ty {
-            area += (rx - lx) as u64 * (by - ty) as u64;
-            min_x = min_x.min(lx);
-            min_y = min_y.min(ty);
-            max_x = max_x.max(rx);
-            max_y = max_y.max(by);
-        }
-    }
-    if area == 0 {
-        if move_count == 0 {
-            return None;
-        }
-        return Some((25, None));
-    }
-    let full_area = (w as u64 * h as u64).max(1);
-    let pct = ((area * 100) / full_area).clamp(1, 100) as u8;
-    let bbox = if max_x > min_x && max_y > min_y {
-        Some((min_x, min_y, max_x - min_x, max_y - min_y))
-    } else {
-        None
-    };
-    Some((pct, bbox))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1479,7 +1383,7 @@ pub fn spawn_screen_worker(controls: StreamControls) -> ScreenWorkerChannels {
     let (frame_tx, frame_rx) = watch::channel(initial_frame);
     let (cursor_tx, cursor_rx) = watch::channel(encode_cursor_sync(0, 0));
     let (cursor_shape_tx, cursor_shape_rx) = watch::channel(Arc::new(Vec::new()));
-    let (rtc_video_tx, _) = broadcast::channel::<Arc<H264Sample>>(8);
+    let (rtc_video_tx, _) = broadcast::channel::<Arc<H264Sample>>(3);
     let stream_start = Instant::now();
     let gpu_mailbox: GpuMailbox = Arc::new((Mutex::new(None), Condvar::new()));
     let h264_failed_flag = Arc::new(AtomicBool::new(false));
@@ -1502,10 +1406,11 @@ pub fn spawn_screen_worker(controls: StreamControls) -> ScreenWorkerChannels {
                 let mut last_emitted_ts_90k: u64 = 0;
 
                 loop {
-                    let wait_dur = if follow_up_at.is_some() {
-                        Duration::from_millis(20)
-                    } else {
-                        Duration::from_millis(250)
+                    let wait_dur = match follow_up_at {
+                        Some(due) => due
+                            .saturating_duration_since(Instant::now())
+                            .max(Duration::from_millis(1)),
+                        None => Duration::from_millis(250),
                     };
                     let msg_opt = {
                         let (lock, cvar) = &*mailbox;
@@ -1646,8 +1551,19 @@ pub fn spawn_screen_worker(controls: StreamControls) -> ScreenWorkerChannels {
                                                 &frame_tx_enc,
                                                 &rtc_video_tx_enc,
                                             );
+                                            if enc.is_async() && !is_idr {
+                                                follow_up_at = Some(
+                                                    Instant::now() + Duration::from_millis(25),
+                                                );
+                                            }
                                         }
-                                        Ok(_) => {}
+                                        Ok(_) => {
+                                            if enc.is_async() {
+                                                follow_up_at = Some(
+                                                    Instant::now() + Duration::from_millis(25),
+                                                );
+                                            }
+                                        }
                                         Err(err) => {
                                             eprintln!(
                                                 "[H264] Zero-copy cached KF failed ({err}), falling back"
@@ -1733,6 +1649,7 @@ pub fn spawn_screen_worker(controls: StreamControls) -> ScreenWorkerChannels {
                                     enc_t0.elapsed().as_micros().min(65535) as u32,
                                     Ordering::Relaxed,
                                 );
+                                controls_enc.encode_seq.fetch_add(1, Ordering::Release);
                                 while let Some((p_bytes, p_idr)) = enc.pop_pending_output() {
                                     let ts = next_monotonic_ts(
                                         capture_ts_90k.saturating_sub(90),
@@ -1786,11 +1703,6 @@ pub fn spawn_screen_worker(controls: StreamControls) -> ScreenWorkerChannels {
                                                     break;
                                                 }
                                             }
-                                        } else {
-                                            // Async MFT 1-frame pipeline delay: avoid duplicate cached encodes during continuous video.
-                                            // Still schedule a delayed flush so a single static desktop change always appears.
-                                            follow_up_at =
-                                                Some(Instant::now() + Duration::from_millis(35));
                                         }
                                     }
                                 }
@@ -1813,12 +1725,17 @@ pub fn spawn_screen_worker(controls: StreamControls) -> ScreenWorkerChannels {
                                             &frame_tx_enc,
                                             &rtc_video_tx_enc,
                                         );
-                                        if is_idr && freshly_created {
+                                        if should_schedule_async_flush(enc.is_async(), true) {
                                             follow_up_at =
-                                                Some(Instant::now() + Duration::from_millis(45));
+                                                Some(Instant::now() + Duration::from_millis(25));
                                         }
                                     }
-                                    Ok(_) => {}
+                                    Ok(_) => {
+                                        if should_schedule_async_flush(enc.is_async(), true) {
+                                            follow_up_at =
+                                                Some(Instant::now() + Duration::from_millis(25));
+                                        }
+                                    }
                                     Err(err) => {
                                         eprintln!(
                                             "[H264] Zero-copy encode failed ({err}), falling back"
@@ -1876,6 +1793,7 @@ pub fn spawn_screen_worker(controls: StreamControls) -> ScreenWorkerChannels {
             let mut slow_encode_until: Option<Instant> = None;
             let mut next_frame_at: Option<Instant> = None;
             let mut encode_ewma_ms: f32 = 16.0;
+            let mut last_seen_encode_seq: u32 = controls.encode_seq.load(Ordering::Acquire);
             let mut timer_active = false;
 
             loop {
@@ -1932,6 +1850,7 @@ pub fn spawn_screen_worker(controls: StreamControls) -> ScreenWorkerChannels {
                     slow_encode_until = None;
                     next_frame_at = None;
                     encode_ewma_ms = 16.0;
+                    last_seen_encode_seq = controls.encode_seq.load(Ordering::Acquire);
                     std::thread::sleep(Duration::from_millis(80));
                     continue;
                 }
@@ -1976,6 +1895,7 @@ pub fn spawn_screen_worker(controls: StreamControls) -> ScreenWorkerChannels {
                     slow_encode_until = None;
                     next_frame_at = None;
                     encode_ewma_ms = 16.0;
+                    last_seen_encode_seq = controls.encode_seq.load(Ordering::Acquire);
                     std::thread::sleep(Duration::from_millis(60));
                     continue;
                 }
@@ -2029,10 +1949,13 @@ pub fn spawn_screen_worker(controls: StreamControls) -> ScreenWorkerChannels {
                 let h264_failed = h264_failed_cap.load(Ordering::Acquire);
                 let want_h264 = (rtc_on || controls.use_h264.load(Ordering::Relaxed)) && !h264_failed;
                 if want_h264 {
-                    let last_enc_us = controls.last_encode_us.load(Ordering::Relaxed);
-                    if last_enc_us > 0 {
-                        let sample_ms = (last_enc_us as f32) / 1000.0;
-                        encode_ewma_ms = encode_ewma_ms * 0.85 + sample_ms * 0.15;
+                    let enc_seq = controls.encode_seq.load(Ordering::Acquire);
+                    if enc_seq != last_seen_encode_seq {
+                        last_seen_encode_seq = enc_seq;
+                        let last_enc_us = controls.last_encode_us.load(Ordering::Relaxed);
+                        if last_enc_us > 0 {
+                            encode_ewma_ms = fold_encode_ewma(encode_ewma_ms, last_enc_us);
+                        }
                     }
                     eff_max_fps = eff_max_fps.min(compute_adaptive_fps_cap(encode_ewma_ms));
                 }
@@ -2936,33 +2859,23 @@ mod tests {
     }
 
     #[test]
-    fn test_summarize_dxgi_dirty_rects_skip_and_bbox() {
-        assert_eq!(summarize_dxgi_dirty_rects(&[], 0, 1366, 768), None);
-        let empty_rect = RECT {
-            left: 100,
-            top: 100,
-            right: 100,
-            bottom: 200,
-        };
-        assert_eq!(summarize_dxgi_dirty_rects(&[empty_rect], 0, 1366, 768), None);
-        assert_eq!(
-            summarize_dxgi_dirty_rects(&[], 1, 1366, 768),
-            Some((25, None))
-        );
-        let r1 = RECT {
-            left: 10,
-            top: 20,
-            right: 110,
-            bottom: 120,
-        };
-        let r2 = RECT {
-            left: 100,
-            top: 50,
-            right: 200,
-            bottom: 150,
-        };
-        let res = summarize_dxgi_dirty_rects(&[r1, r2], 0, 1000, 1000).expect("dirty bbox");
-        assert_eq!(res.0, 2);
-        assert_eq!(res.1, Some((10, 20, 190, 130)));
+    fn test_async_flush_and_ewma_outlier_clamp() {
+        assert!(should_schedule_async_flush(true, true));
+        assert!(!should_schedule_async_flush(true, false));
+        assert!(!should_schedule_async_flush(false, true));
+        assert!(!should_schedule_async_flush(false, false));
+
+        // A single 120ms spike must be clamped to 45ms so EWMA doesn't collapse to 15 FPS
+        let spiked = fold_encode_ewma(16.0, 120_000);
+        assert!((spiked - (16.0 * 0.70 + 45.0 * 0.30)).abs() < 0.01);
+        assert!(compute_adaptive_fps_cap(spiked) >= 30);
+
+        // Normal 12ms samples smoothly pull EWMA back down
+        let mut ewma = spiked;
+        for _ in 0..8 {
+            ewma = fold_encode_ewma(ewma, 12_000);
+        }
+        assert!(ewma < 14.0, "expected EWMA to recover below 14ms, got {ewma}");
+        assert_eq!(compute_adaptive_fps_cap(ewma), 60);
     }
 }

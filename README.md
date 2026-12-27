@@ -1,4 +1,4 @@
-# REMOTE.LAPTOP (v1.7.0)
+# REMOTE.LAPTOP (v1.7.4)
 
 Aplikasi kendali jarak jauh laptop Windows dari browser HP tanpa perlu instal aplikasi mobile. Dikemas sebagai satu binary Rust ringan (`~6.1 MB`) dengan antarmuka web TypeScript tertanam (`rust-embed`).
 
@@ -17,7 +17,7 @@ Aplikasi kendali jarak jauh laptop Windows dari browser HP tanpa perlu instal ap
 ## Cara Pakai (Quick Start)
 
 ### Opsi 1 — Installer Windows (Direkomendasikan)
-1. Jalankan **`RemoteLaptop-Setup-1.7.0.exe`** (hasil dari `build-installer.bat` atau GitHub Releases) → *Next → Finish*.
+1. Jalankan **`RemoteLaptop-Setup-1.7.4.exe`** (hasil dari `build-installer.bat` atau GitHub Releases) → *Next → Finish*.
    - Installer otomatis memasang aplikasi ke `Program Files\RemoteLaptop`, membuat shortcut **Start Menu / Desktop**, dan mengatur **Windows Firewall (TCP 8080/8443 + UDP 8081)** sekali saja saat instalasi.
    - Data konfigurasi, perangkat tersimpan, dan log disimpan di `%LOCALAPPDATA%\RemoteLaptop` (tambahkan file `.portable` di sebelah `.exe` jika ingin mode portabel).
 2. Buka **REMOTE.LAPTOP** dari Start Menu atau Desktop — aplikasi berjalan halus di **System Tray** tanpa jendela CMD hitam, dan **Host Console** terbuka otomatis di `http://127.0.0.1:8080/host`.
@@ -45,7 +45,7 @@ Aplikasi kendali jarak jauh laptop Windows dari browser HP tanpa perlu instal ap
 | --- | --- |
 | `host-agent/` | Server Rust (DXGI, H.264 MFT, WASAPI/Opus, WebRTC `str0m`, Axum, System Tray) |
 | `web-client/` | Antarmuka web TypeScript + Vite (tertanam ke `host-agent/dist/`) |
-| `installer/` | Skrip Inno Setup (`remote-laptop.iss`) untuk membuat `RemoteLaptop-Setup-1.7.0.exe` |
+| `installer/` | Skrip Inno Setup (`remote-laptop.iss`) untuk membuat `RemoteLaptop-Setup-1.7.4.exe` |
 | `build-installer.bat` | Build rilis lengkap & paketkan menjadi installer Windows |
 | `start-remote.bat` | Launcher dev/repo Host Server + setup Firewall LAN |
 | `build-release.bat` | Script build frontend & binary rilis Rust |
@@ -63,7 +63,7 @@ Pada hasil `git clone` baru, `build-release.bat` otomatis menginstal dependensi 
 # Build frontend & binary rilis (PowerShell / CMD)
 .\build-release.bat
 
-# Build installer Windows (menghasilkan dist\RemoteLaptop-Setup-1.7.0.exe)
+# Build installer Windows (menghasilkan dist\RemoteLaptop-Setup-1.7.4.exe)
 .\build-installer.bat
 
 # Atau dari Git Bash

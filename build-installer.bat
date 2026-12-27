@@ -3,7 +3,7 @@ setlocal
 cd /d "%~dp0"
 
 echo ========================================================
-echo   PACKAGING REMOTE.LAPTOP v1.7.0 WINDOWS INSTALLER
+echo   PACKAGING REMOTE.LAPTOP v1.7.4 WINDOWS INSTALLER
 echo ========================================================
 
 if /I "%~1"=="--skip-build" (
@@ -39,13 +39,26 @@ if not defined ISCC (
   exit /b 1
 )
 
+set "TMP_OUT=%TEMP%\rl_iscc_%RANDOM%"
+mkdir "%TMP_OUT%" >nul 2>&1
+
 echo [2/2] Mengompilasi installer dengan %ISCC%...
-"%ISCC%" "installer\remote-laptop.iss"
+"%ISCC%" "/O%TMP_OUT%" "installer\remote-laptop.iss"
 if errorlevel 1 (
+  rmdir /s /q "%TMP_OUT%" >nul 2>&1
   echo [ERROR] Kompilasi installer gagal!
   exit /b 1
 )
 
+if not exist "dist" mkdir "dist" >nul 2>&1
+move /y "%TMP_OUT%\RemoteLaptop-Setup-1.7.4.exe" "dist\RemoteLaptop-Setup-1.7.4.exe" >nul
+if errorlevel 1 (
+  rmdir /s /q "%TMP_OUT%" >nul 2>&1
+  echo [ERROR] Gagal memindahkan installer ke dist\RemoteLaptop-Setup-1.7.4.exe! Tutup file jika sedang dibuka.
+  exit /b 1
+)
+rmdir /s /q "%TMP_OUT%" >nul 2>&1
+
 echo.
-echo [SELESAI] Installer tersedia di: dist\RemoteLaptop-Setup-1.7.0.exe
+echo [SELESAI] Installer tersedia di: dist\RemoteLaptop-Setup-1.7.4.exe
 endlocal

@@ -58,6 +58,7 @@ export class RtcRemoteClient {
   private isWan: boolean;
   private smoothMode: SmoothMode;
   private lipSyncMs = 0;
+  private audioHintApplied = false;
   private destroyed = false;
   private connected = false;
   private fellBack = false;
@@ -67,6 +68,7 @@ export class RtcRemoteClient {
   private statsWanted = false;
   private watchdogTimer: number | null = null;
   private disconnectedTimer: number | null = null;
+  private ctrlCloseTimer: number | null = null;
   private statsTimer: number | null = null;
   private rvfcHandle: number | null = null;
   private fpsCounter = 0;
@@ -91,15 +93,20 @@ export class RtcRemoteClient {
     this.lipSyncMs = Math.max(-100, Math.min(100, Math.round(opts.lipSyncMs ?? 0)));
   }
 
-  private applyReceiverHint(recv: RTCRtpReceiver | null, targetMs: number): void {
+  private applyReceiverHint(recv: RTCRtpReceiver | null, targetMs: number | null): void {
     const r = recv as (RTCRtpReceiver & {
       playoutDelayHint?: number;
-      jitterBufferTarget?: number;
+      jitterBufferTarget?: number | null;
     }) | null;
     if (!r) return;
     try {
-      if ('jitterBufferTarget' in r) r.jitterBufferTarget = targetMs;
-      if ('playoutDelayHint' in r) r.playoutDelayHint = targetMs / 1000;
+      if (targetMs === null) {
+        if ('jitterBufferTarget' in r) r.jitterBufferTarget = null;
+        if ('playoutDelayHint' in r) r.playoutDelayHint = undefined;
+      } else {
+        if ('jitterBufferTarget' in r) r.jitterBufferTarget = targetMs;
+        if ('playoutDelayHint' in r) r.playoutDelayHint = targetMs / 1000;
+      }
     } catch {}
   }
 
@@ -110,7 +117,13 @@ export class RtcRemoteClient {
       this.lipSyncMs
     );
     this.applyReceiverHint(this.videoReceiver, videoMs);
-    this.applyReceiverHint(this.audioReceiver, audioMs);
+    if (audioMs !== null) {
+      this.applyReceiverHint(this.audioReceiver, audioMs);
+      this.audioHintApplied = true;
+    } else if (this.audioHintApplied) {
+      this.applyReceiverHint(this.audioReceiver, null);
+      this.audioHintApplied = false;
+    }
   }
 
   public setSmoothMode(mode: SmoothMode): void {
@@ -308,6 +321,16 @@ export class RtcRemoteClient {
       const pkt = decodeHostPacket(ev.data);
       if (pkt) this.opts.onControlPacket(pkt);
     };
+    ctrl.onclose = () => {
+      if (this.destroyed || !this.connected || this.ctrlCloseTimer !== null) return;
+      this.ctrlCloseTimer = window.setTimeout(() => {
+        this.ctrlCloseTimer = null;
+        if (!this.destroyed && this.connected && this.ctrlDc?.readyState !== 'open') {
+          this.destroy();
+          this.opts.onDisconnected();
+        }
+      }, 2500);
+    };
 
     const input = pc.createDataChannel('input', { ordered: false, maxRetransmits: 0 });
     input.binaryType = 'arraybuffer';
@@ -393,7 +416,7 @@ export class RtcRemoteClient {
               this.destroy();
               this.opts.onDisconnected();
             }
-          }, 8000);
+          }, this.isWan ? 16000 : 12000);
         }
       } else if (st === 'closed') {
         if (this.connected) {
@@ -403,11 +426,19 @@ export class RtcRemoteClient {
       }
     };
 
+    pc.onconnectionstatechange = () => {
+      if (this.destroyed) return;
+      if (pc.connectionState === 'failed' && this.connected) {
+        this.destroy();
+        this.opts.onDisconnected();
+      }
+    };
+
     this.watchdogTimer = window.setTimeout(() => {
       if (!this.connected && !this.destroyed) {
         this.triggerFallback();
       }
-    }, 4500);
+    }, this.isWan ? 8000 : 5000);
 
     try {
       const offer = await pc.createOffer();
@@ -587,6 +618,10 @@ export class RtcRemoteClient {
       clearTimeout(this.disconnectedTimer);
       this.disconnectedTimer = null;
     }
+    if (this.ctrlCloseTimer !== null) {
+      clearTimeout(this.ctrlCloseTimer);
+      this.ctrlCloseTimer = null;
+    }
     if (this.statsTimer !== null) {
       clearInterval(this.statsTimer);
       this.statsTimer = null;
@@ -613,8 +648,14 @@ export class RtcRemoteClient {
     } catch {}
     this.pc = null;
     this.videoReceiver = null;
+    this.audioReceiver = null;
+    this.audioHintApplied = false;
     try {
       this.videoEl.srcObject = null;
+    } catch {}
+    try {
+      this.audioEl.pause();
+      this.audioEl.srcObject = null;
     } catch {}
     try {
       this.audioEl.pause();

@@ -93,10 +93,14 @@ fn try_tailscale_cert(dns_name: &str) -> Option<(String, String)> {
     let _ = fs::create_dir_all(&certs_dir);
     let cert_path = certs_dir.join("tailscale.crt");
     let key_path = certs_dir.join("tailscale.key");
+    let fail_path = certs_dir.join("tailscale.failed");
     let cert_s = cert_path.to_string_lossy().into_owned();
     let key_s = key_path.to_string_lossy().into_owned();
     if is_fresh_file(&cert_path, 7 * 86400) && is_fresh_file(&key_path, 7 * 86400) {
         return Some((cert_s, key_s));
+    }
+    if is_fresh_file(&fail_path, 24 * 3600) {
+        return None;
     }
     let exe = find_tailscale_exe()?;
     let out = std::process::Command::new(exe)
@@ -105,8 +109,10 @@ fn try_tailscale_cert(dns_name: &str) -> Option<(String, String)> {
         .output()
         .ok()?;
     if out.status.success() && cert_path.exists() && key_path.exists() {
+        let _ = fs::remove_file(&fail_path);
         Some((cert_s, key_s))
     } else {
+        let _ = fs::write(&fail_path, dns_name);
         None
     }
 }

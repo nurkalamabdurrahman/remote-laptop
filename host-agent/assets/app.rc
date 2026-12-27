@@ -1,8 +1,8 @@
 1 ICON "app.ico"
 
 1 VERSIONINFO
-FILEVERSION 1,7,0,0
-PRODUCTVERSION 1,7,0,0
+FILEVERSION 1,7,4,0
+PRODUCTVERSION 1,7,4,0
 FILEFLAGSMASK 0x3fL
 FILEFLAGS 0x0L
 FILEOS 0x40004L
@@ -15,11 +15,11 @@ BEGIN
         BEGIN
             VALUE "CompanyName", "REMOTE.LAPTOP"
             VALUE "FileDescription", "REMOTE.LAPTOP Host Agent"
-            VALUE "FileVersion", "1.7.0"
+            VALUE "FileVersion", "1.7.4"
             VALUE "InternalName", "remote-laptop"
             VALUE "OriginalFilename", "remote-laptop.exe"
             VALUE "ProductName", "REMOTE.LAPTOP"
-            VALUE "ProductVersion", "1.7.0"
+            VALUE "ProductVersion", "1.7.4"
         END
     END
     BLOCK "VarFileInfo"

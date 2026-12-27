@@ -118,6 +118,28 @@ fn encode_desktop_dims(w: u16, h: u16) -> [u8; 5] {
     [OP_DESKTOP_DIMS, wb[0], wb[1], hb[0], hb[1]]
 }
 
+pub(crate) fn is_transient_udp_recv_error(err: &std::io::Error) -> bool {
+    use std::io::ErrorKind;
+    if matches!(
+        err.kind(),
+        ErrorKind::ConnectionReset
+            | ErrorKind::ConnectionRefused
+            | ErrorKind::ConnectionAborted
+            | ErrorKind::WouldBlock
+            | ErrorKind::Interrupted
+            | ErrorKind::TimedOut
+    ) {
+        return true;
+    }
+    // Windows Winsock2 transient UDP errors:
+    // 10054 WSAECONNRESET, 10052 WSAENETRESET, 10035 WSAEWOULDBLOCK,
+    // 10040 WSAEMSGSIZE, 10061 WSAECONNREFUSED, 10065 WSAEHOSTUNREACH, 10051 WSAENETUNREACH
+    matches!(
+        err.raw_os_error(),
+        Some(10054 | 10052 | 10035 | 10040 | 10061 | 10065 | 10051)
+    )
+}
+
 fn bind_rtc_udp_sockets(preferred_port: u16, ips: &[IpAddr]) -> Result<Vec<Arc<UdpSocket>>, String> {
     let mut seen = HashSet::new();
     let mut unique_ips = Vec::new();
@@ -134,9 +156,18 @@ fn bind_rtc_udp_sockets(preferred_port: u16, ips: &[IpAddr]) -> Result<Vec<Arc<U
     let mut sockets = Vec::new();
     for ip in unique_ips {
         let addr = SocketAddr::new(ip, preferred_port);
-        let sock = match std::net::UdpSocket::bind(addr)
-            .or_else(|_| std::net::UdpSocket::bind(SocketAddr::new(ip, 0)))
-        {
+        let mut bound_pref = None;
+        for attempt in 0..5 {
+            match std::net::UdpSocket::bind(addr) {
+                Ok(s) => {
+                    bound_pref = Some(s);
+                    break;
+                }
+                Err(_) if attempt < 4 => std::thread::sleep(Duration::from_millis(25)),
+                Err(_) => break,
+            }
+        }
+        let sock = match bound_pref.ok_or(()).or_else(|_| std::net::UdpSocket::bind(SocketAddr::new(ip, 0))) {
             Ok(s) => s,
             Err(e) => {
                 eprintln!("[RTC] UDP bind skip {ip}: {e}");
@@ -226,6 +257,7 @@ fn drain_rtc_outputs(
     input_id: &mut Option<ChannelId>,
     connected: &mut bool,
     closed: &mut bool,
+    ice_disconnected_since: &mut Option<Instant>,
     pending_cmds: &mut Vec<ClientMessage>,
     cursor_to_send: &mut Option<[u8; 5]>,
     dg_ctrl: &mut DelayGradientController,
@@ -262,6 +294,7 @@ fn drain_rtc_outputs(
             Ok(Output::Event(ev)) => match ev {
                 Event::Connected => {
                     *connected = true;
+                    *ice_disconnected_since = None;
                     state.controls.force_keyframe.store(true, Ordering::Relaxed);
                     state.controls.wake_capture.store(true, Ordering::Relaxed);
                 }
@@ -282,11 +315,6 @@ fn drain_rtc_outputs(
                         .controls
                         .bwe_scale_pct
                         .store(next_scale, Ordering::Relaxed);
-                    let cur_loss = state.audio_controls.packet_loss_pct.load(Ordering::Relaxed);
-                    state
-                        .audio_controls
-                        .packet_loss_pct
-                        .store(cur_loss.saturating_add(4).min(20), Ordering::Relaxed);
                     state.controls.force_keyframe.store(true, Ordering::Relaxed);
                     state.controls.wake_capture.store(true, Ordering::Relaxed);
                 }
@@ -325,8 +353,16 @@ fn drain_rtc_outputs(
                         pending_cmds.push(cmd);
                     }
                 }
-                Event::IceConnectionStateChange(IceConnectionState::Disconnected)
-                | Event::Closed => {
+                Event::IceConnectionStateChange(IceConnectionState::Connected)
+                | Event::IceConnectionStateChange(IceConnectionState::Completed) => {
+                    *ice_disconnected_since = None;
+                }
+                Event::IceConnectionStateChange(IceConnectionState::Disconnected) => {
+                    if ice_disconnected_since.is_none() {
+                        *ice_disconnected_since = Some(Instant::now());
+                    }
+                }
+                Event::Closed => {
                     *closed = true;
                 }
                 _ => {}
@@ -477,10 +513,6 @@ pub async fn start_rtc_session(
         state_task.controls.force_keyframe.store(true, Ordering::Relaxed);
         state_task.controls.has_client.store(true, Ordering::SeqCst);
         state_task.controls.wake_capture.store(true, Ordering::Relaxed);
-        state_task
-            .audio_controls
-            .packet_loss_pct
-            .store(if is_wan { 3 } else { 0 }, Ordering::Relaxed);
 
         let (udp_tx, mut udp_rx) = mpsc::channel::<(SocketAddr, SocketAddr, Vec<u8>)>(128);
         let mut recv_tasks = Vec::with_capacity(sockets.len());
@@ -497,7 +529,11 @@ pub async fn start_rtc_session(
                                 continue;
                             }
                         }
-                        Err(_) => break,
+                        Err(e) if is_transient_udp_recv_error(&e) => continue,
+                        Err(e) => {
+                            eprintln!("[RTC] fatal UDP recv error on {local_addr}: {e}");
+                            break;
+                        }
                     }
                 }
             }));
@@ -523,6 +559,7 @@ pub async fn start_rtc_session(
         let mut input_id: Option<ChannelId> = None;
         let mut connected = false;
         let mut closed = false;
+        let mut ice_disconnected_since: Option<Instant> = None;
         let mut last_desktop_dims: (u16, u16) = (0, 0);
         let mut last_cursor_push = Instant::now() - Duration::from_secs(1);
         let mut pending_cmds = Vec::new();
@@ -540,6 +577,7 @@ pub async fn start_rtc_session(
             &mut input_id,
             &mut connected,
             &mut closed,
+            &mut ice_disconnected_since,
             &mut pending_cmds,
             &mut pending_cursor,
             &mut dg_ctrl,
@@ -549,6 +587,13 @@ pub async fn start_rtc_session(
         let mut close_reason = "closed".to_owned();
 
         while !closed {
+            if let Some(since) = ice_disconnected_since {
+                if since.elapsed() >= Duration::from_secs(20) {
+                    close_reason = "ice_disconnected_timeout".to_owned();
+                    rtc.disconnect();
+                    break;
+                }
+            }
             // Process any decoded client control/input commands & drain outputs once per batch
             if !pending_cmds.is_empty() {
                 let cmds: Vec<ClientMessage> = pending_cmds.drain(..).collect();
@@ -684,6 +729,7 @@ pub async fn start_rtc_session(
                         &mut input_id,
                         &mut connected,
                         &mut closed,
+                        &mut ice_disconnected_since,
                         &mut pending_cmds,
                         &mut pending_cursor,
                         &mut dg_ctrl,
@@ -711,6 +757,7 @@ pub async fn start_rtc_session(
                             &mut input_id,
                             &mut connected,
                             &mut closed,
+                            &mut ice_disconnected_since,
                             &mut pending_cmds,
                             &mut pending_cursor,
                             &mut dg_ctrl,
@@ -741,6 +788,7 @@ pub async fn start_rtc_session(
                             &mut input_id,
                             &mut connected,
                             &mut closed,
+                            &mut ice_disconnected_since,
                             &mut pending_cmds,
                             &mut pending_cursor,
                             &mut dg_ctrl,
@@ -764,6 +812,7 @@ pub async fn start_rtc_session(
                     &mut input_id,
                     &mut connected,
                     &mut closed,
+                    &mut ice_disconnected_since,
                     &mut pending_cmds,
                     &mut pending_cursor,
                     &mut dg_ctrl,
@@ -813,6 +862,7 @@ pub async fn start_rtc_session(
                                 &mut input_id,
                                 &mut connected,
                                 &mut closed,
+                                &mut ice_disconnected_since,
                                 &mut pending_cmds,
                                 &mut pending_cursor,
                                 &mut dg_ctrl,
@@ -847,6 +897,7 @@ pub async fn start_rtc_session(
                                     &mut input_id,
                                     &mut connected,
                                     &mut closed,
+                                    &mut ice_disconnected_since,
                                     &mut pending_cmds,
                                     &mut pending_cursor,
                                     &mut dg_ctrl,
@@ -871,6 +922,7 @@ pub async fn start_rtc_session(
                         &mut input_id,
                         &mut connected,
                         &mut closed,
+                        &mut ice_disconnected_since,
                         &mut pending_cmds,
                         &mut pending_cursor,
                         &mut dg_ctrl,
@@ -892,7 +944,7 @@ pub async fn start_rtc_session(
                             if connected {
                                 if let (Some(mid), Some(pt)) = (video_mid, video_pt) {
                                     let (min_pd_ms, max_pd_ms): (u64, u64) =
-                                        if is_wan { (20, 120) } else { (10, 80) };
+                                        if is_wan { (10, 60) } else { (0, 30) };
                                     for sample in batch {
                                         if sample.desktop_w > 0
                                             && sample.desktop_h > 0
@@ -918,6 +970,7 @@ pub async fn start_rtc_session(
                                                     &mut input_id,
                                                     &mut connected,
                                                     &mut closed,
+                                                    &mut ice_disconnected_since,
                                                     &mut pending_cmds,
                                                     &mut pending_cursor,
                                                     &mut dg_ctrl,
@@ -960,6 +1013,7 @@ pub async fn start_rtc_session(
                                             &mut input_id,
                                             &mut connected,
                                             &mut closed,
+                                            &mut ice_disconnected_since,
                                             &mut pending_cmds,
                                             &mut pending_cursor,
                                             &mut dg_ctrl,
@@ -999,6 +1053,7 @@ pub async fn start_rtc_session(
                                     &mut input_id,
                                     &mut connected,
                                     &mut closed,
+                                    &mut ice_disconnected_since,
                                     &mut pending_cmds,
                                     &mut pending_cursor,
                                     &mut dg_ctrl,
@@ -1014,20 +1069,6 @@ pub async fn start_rtc_session(
                     let enc_us = state_task.controls.last_encode_us.load(Ordering::Relaxed).min(65535) as u16;
                     let br_kbps = state_task.controls.last_bitrate_kbps.load(Ordering::Relaxed);
                     let bwe_scale = state_task.controls.bwe_scale_pct.load(Ordering::Relaxed);
-                    let cur_loss = state_task.audio_controls.packet_loss_pct.load(Ordering::Relaxed);
-                    let next_loss = if bwe_scale >= 90 {
-                        cur_loss.saturating_sub(2)
-                    } else if bwe_scale < 80 {
-                        cur_loss.max(5)
-                    } else {
-                        cur_loss
-                    };
-                    if next_loss != cur_loss {
-                        state_task
-                            .audio_controls
-                            .packet_loss_pct
-                            .store(next_loss, Ordering::Relaxed);
-                    }
                     let pkt = encode_telemetry(
                         blt_us,
                         enc_us,
@@ -1053,6 +1094,7 @@ pub async fn start_rtc_session(
                             &mut input_id,
                             &mut connected,
                             &mut closed,
+                            &mut ice_disconnected_since,
                             &mut pending_cmds,
                             &mut pending_cursor,
                             &mut dg_ctrl,
@@ -1657,5 +1699,21 @@ mod tests {
             tx_count >= 22,
             "Expected >=22 RTP packets flushed immediately by NullPacer, got {tx_count}"
         );
+    }
+
+    #[test]
+    fn test_transient_udp_recv_error_classification() {
+        assert!(is_transient_udp_recv_error(&std::io::Error::from(
+            std::io::ErrorKind::ConnectionReset
+        )));
+        assert!(is_transient_udp_recv_error(&std::io::Error::from(
+            std::io::ErrorKind::WouldBlock
+        )));
+        assert!(is_transient_udp_recv_error(
+            &std::io::Error::from_raw_os_error(10054)
+        ));
+        assert!(!is_transient_udp_recv_error(&std::io::Error::from(
+            std::io::ErrorKind::InvalidInput
+        )));
     }
 }

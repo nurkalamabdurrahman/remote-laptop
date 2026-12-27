@@ -293,7 +293,7 @@ export class TouchpadController {
       }
 
       const elapsed = Date.now() - this.startTime;
-      if (!this.moved && elapsed < 180) {
+      if (e.type === 'touchend' && !this.moved && elapsed < 180) {
         if (this.maxFingers === 1) {
           this.sendBinary(encodeMouseButton(MOUSE_BTN.LEFT, ACTION.DOWN));
           this.sendBinary(encodeMouseButton(MOUSE_BTN.LEFT, ACTION.UP));
@@ -665,7 +665,7 @@ export class TouchpadController {
         this.twoFingerPrevMid = null;
         this.twoFingerPanOrigin = null;
 
-        if (hadTap && !wasLongPress) {
+        if (e.type === 'pointerup' && hadTap && !wasLongPress) {
           if (this.directTouch) {
             const pt = this.renderer.clientToDesktopCoords(e.clientX, e.clientY);
             if (pt) {

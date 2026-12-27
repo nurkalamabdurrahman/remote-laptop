@@ -57,17 +57,18 @@ test('computeTextDiff handles typing, sentinel backspace, and Gboard predictive 
   });
 });
 
-test('computePlayoutTargetsMs handles LAN/WAN, smooth/responsive, and clamped Lip-Sync offsets', () => {
-  assert.deepEqual(computePlayoutTargetsMs('smooth', false, 0), { videoMs: 35, audioMs: 20 });
-  assert.deepEqual(computePlayoutTargetsMs('smooth', true, 0), { videoMs: 55, audioMs: 40 });
-  assert.deepEqual(computePlayoutTargetsMs('responsive', false, 0), { videoMs: 15, audioMs: 20 });
-  assert.deepEqual(computePlayoutTargetsMs('responsive', true, 0), { videoMs: 25, audioMs: 40 });
+test('computePlayoutTargetsMs handles LAN/WAN, smooth/responsive, and opt-in Lip-Sync offsets', () => {
+  // At 0 ms, audioMs is null so Chrome NetEQ manages jitter buffer natively
+  assert.deepEqual(computePlayoutTargetsMs('smooth', false, 0), { videoMs: 20, audioMs: null });
+  assert.deepEqual(computePlayoutTargetsMs('smooth', true, 0), { videoMs: 40, audioMs: null });
+  assert.deepEqual(computePlayoutTargetsMs('responsive', false, 0), { videoMs: 0, audioMs: null });
+  assert.deepEqual(computePlayoutTargetsMs('responsive', true, 0), { videoMs: 15, audioMs: null });
 
   // Positive offset delays audio relative to video
-  assert.deepEqual(computePlayoutTargetsMs('smooth', false, 60), { videoMs: 35, audioMs: 80 });
-  // Negative offset delays video relative to audio
-  assert.deepEqual(computePlayoutTargetsMs('smooth', false, -50), { videoMs: 85, audioMs: 20 });
+  assert.deepEqual(computePlayoutTargetsMs('smooth', false, 60), { videoMs: 20, audioMs: 80 });
+  // Negative offset delays video relative to audio (leaving audio native)
+  assert.deepEqual(computePlayoutTargetsMs('smooth', false, -50), { videoMs: 70, audioMs: null });
   // Clamping to [-100, +100]
-  assert.deepEqual(computePlayoutTargetsMs('smooth', true, 999), { videoMs: 55, audioMs: 140 });
-  assert.deepEqual(computePlayoutTargetsMs('smooth', true, -999), { videoMs: 155, audioMs: 40 });
+  assert.deepEqual(computePlayoutTargetsMs('smooth', true, 999), { videoMs: 40, audioMs: 140 });
+  assert.deepEqual(computePlayoutTargetsMs('smooth', true, -999), { videoMs: 140, audioMs: null });
 });
