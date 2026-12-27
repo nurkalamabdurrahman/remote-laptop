@@ -21,7 +21,7 @@ import { RtcRemoteClient, type SmoothMode } from './rtcClient';
 import { TouchpadController } from './touchpad';
 import { WebGLVideoRenderer, type SharpnessMode } from './webglRenderer';
 
-const APP_VERSION = '1.8.2';
+const APP_VERSION = '1.8.3';
 const TOKEN_KEY = 'remote_laptop_rust_token_v1';
 const DEVICE_ID_KEY = 'remote_laptop_device_id_v1';
 const THEME_KEY = 'remote_laptop_theme_v1';

@@ -1,3 +1,4 @@
+import { sanitizeTouchDelta } from './inputMath';
 import {
   ACTION,
   MOUSE_BTN,
@@ -182,10 +183,31 @@ export class TouchpadController {
     return this.setSensitivity(this.sensitivity + delta);
   }
 
+  private clearPendingMotion(): void {
+    if (this.flushTimerId !== null) {
+      clearTimeout(this.flushTimerId);
+      this.flushTimerId = null;
+    }
+    this.accDx = 0;
+    this.accDy = 0;
+    this.remX = 0;
+    this.remY = 0;
+  }
+
   private bindPadEvents(): void {
     this.surface.addEventListener(
       'touchstart',
       (e) => {
+        // Prune any stale ghost touch IDs no longer present on screen
+        const liveIds = new Set<number>();
+        for (let i = 0; i < e.touches.length; i++) {
+          liveIds.add(e.touches[i].identifier);
+        }
+        for (const id of Array.from(this.touches.keys())) {
+          if (!liveIds.has(id)) {
+            this.touches.delete(id);
+          }
+        }
         if (this.touches.size === 0 && (e.target as HTMLElement | null)?.closest('button')) {
           return;
         }
@@ -236,14 +258,17 @@ export class TouchpadController {
           if (prev) {
             const rawDx = t.clientX - prev.x;
             const rawDy = t.clientY - prev.y;
+            const { dx, dy } = sanitizeTouchDelta(rawDx, rawDy);
             if (Math.hypot(t.clientX - prev.originX, t.clientY - prev.originY) > 10) {
               this.moved = true;
             }
-            const speed = Math.hypot(rawDx, rawDy);
-            const gain = this.sensitivity * (1 + 0.85 * (speed / (speed + 22)));
-            this.accDx += rawDx * gain;
-            this.accDy += rawDy * gain;
-            this.scheduleFlush();
+            if (dx !== 0 || dy !== 0) {
+              const speed = Math.hypot(dx, dy);
+              const gain = this.sensitivity * (1 + 0.85 * (speed / (speed + 22)));
+              this.accDx += dx * gain;
+              this.accDy += dy * gain;
+              this.scheduleFlush();
+            }
 
             prev.x = t.clientX;
             prev.y = t.clientY;
@@ -284,6 +309,7 @@ export class TouchpadController {
         this.touches.delete(e.changedTouches[i].identifier);
       }
       if (e.touches.length > 0) return;
+      this.clearPendingMotion();
       this.surface.classList.remove('touchpad-active');
 
       if (this.holdingDrag) {
@@ -344,19 +370,16 @@ export class TouchpadController {
     if (now - this.lastMoveSentAt >= this.minMoveIntervalMs) {
       const totalX = this.accDx + this.remX;
       const totalY = this.accDy + this.remY;
-      const sendX = Math.trunc(totalX);
-      const sendY = Math.trunc(totalY);
-      this.remX = totalX - sendX;
-      this.remY = totalY - sendY;
+      const sendX = Math.max(-160, Math.min(160, Math.trunc(totalX)));
+      const sendY = Math.max(-160, Math.min(160, Math.trunc(totalY)));
+      this.remX = totalX - Math.trunc(totalX);
+      this.remY = totalY - Math.trunc(totalY);
       this.accDx = 0;
       this.accDy = 0;
 
       if (sendX !== 0 || sendY !== 0) {
         if (this.deltaEl) this.deltaEl.textContent = `Δ${sendX},${sendY}`;
         this.lastMoveSentAt = now;
-        if (!this.directTouch) {
-          this.renderer.nudgeCursorLocal(sendX, sendY);
-        }
         this.sendBinary(encodeMouseMove(sendX, sendY));
       }
     }
@@ -489,9 +512,10 @@ export class TouchpadController {
     });
 
     this.screenPane.addEventListener('pointermove', (e) => {
-      if (this.screenPointers.has(e.pointerId)) {
-        this.screenPointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+      if (!this.screenPointers.has(e.pointerId)) {
+        return;
       }
+      this.screenPointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
       if (this.screenPointers.size === 2) {
         this.cancelLongPress();
         const pts = Array.from(this.screenPointers.values());
@@ -616,11 +640,14 @@ export class TouchpadController {
           const rawDx = e.clientX - this.screenPrevPos.x;
           const rawDy = e.clientY - this.screenPrevPos.y;
           this.screenPrevPos = { x: e.clientX, y: e.clientY };
-          const speed = Math.hypot(rawDx, rawDy);
-          const gain = this.sensitivity * (1 + 0.85 * (speed / (speed + 22)));
-          this.accDx += rawDx * gain;
-          this.accDy += rawDy * gain;
-          this.scheduleFlush();
+          const { dx, dy } = sanitizeTouchDelta(rawDx, rawDy);
+          if (dx !== 0 || dy !== 0) {
+            const speed = Math.hypot(dx, dy);
+            const gain = this.sensitivity * (1 + 0.85 * (speed / (speed + 22)));
+            this.accDx += dx * gain;
+            this.accDy += dy * gain;
+            this.scheduleFlush();
+          }
         }
       }
     });
@@ -660,6 +687,7 @@ export class TouchpadController {
         this.screenPrevPos = null;
         this.screenTapStart = null;
         this.screenScrollAnchorSent = false;
+        this.clearPendingMotion();
         this.scrollAccX = 0;
         this.scrollAccY = 0;
         this.scrollAxis = 'none';

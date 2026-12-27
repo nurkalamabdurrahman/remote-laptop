@@ -5,6 +5,7 @@ import {
   computePlayoutTargetsMs,
   computeTextDiff,
   mapClientToDesktop,
+  sanitizeTouchDelta,
 } from '../src/inputMath.ts';
 
 test('clampPan keeps viewport inside screen bounds across zoom levels', () => {
@@ -71,4 +72,12 @@ test('computePlayoutTargetsMs handles LAN/WAN, smooth/responsive, and opt-in Lip
   // Clamping to [-100, +100]
   assert.deepEqual(computePlayoutTargetsMs('smooth', true, 999), { videoMs: 40, audioMs: 140 });
   assert.deepEqual(computePlayoutTargetsMs('smooth', true, -999), { videoMs: 140, audioMs: null });
+});
+
+test('sanitizeTouchDelta passes normal swipes and rejects palm/digitizer jump spikes', () => {
+  assert.deepEqual(sanitizeTouchDelta(12, -8), { dx: 12, dy: -8 });
+  assert.deepEqual(sanitizeTouchDelta(120, -120), { dx: 120, dy: -120 });
+  assert.deepEqual(sanitizeTouchDelta(121, 5), { dx: 0, dy: 0 });
+  assert.deepEqual(sanitizeTouchDelta(2, -180), { dx: 0, dy: 0 });
+  assert.deepEqual(sanitizeTouchDelta(Number.NaN, 10), { dx: 0, dy: 0 });
 });

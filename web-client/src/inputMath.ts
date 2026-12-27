@@ -108,3 +108,17 @@ export function computePlayoutTargetsMs(
   }
   return { videoMs: baseVideoMs + Math.abs(offset), audioMs: null };
 }
+
+export function sanitizeTouchDelta(
+  rawDx: number,
+  rawDy: number,
+  maxJumpPx = 120
+): { dx: number; dy: number } {
+  if (!Number.isFinite(rawDx) || !Number.isFinite(rawDy)) {
+    return { dx: 0, dy: 0 };
+  }
+  if (Math.abs(rawDx) > maxJumpPx || Math.abs(rawDy) > maxJumpPx) {
+    return { dx: 0, dy: 0 };
+  }
+  return { dx: rawDx, dy: rawDy };
+}

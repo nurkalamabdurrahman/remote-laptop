@@ -582,6 +582,7 @@ pub async fn start_rtc_session(
         let mut ice_disconnected_since: Option<Instant> = None;
         let mut last_desktop_dims: (u16, u16) = (0, 0);
         let mut last_cursor_push = Instant::now() - Duration::from_secs(1);
+        let mut last_sent_cursor: Option<[u8; 5]> = None;
         let mut pending_cmds = Vec::new();
         let mut pending_cursor: Option<[u8; 5]> = None;
         let mut cursor_flush = tokio::time::interval(Duration::from_millis(12));
@@ -626,19 +627,22 @@ pub async fn start_rtc_session(
                                 input::move_mouse_rel(dx, dy);
                                 let (cx, cy) = input::get_cursor_pos();
                                 let pkt = encode_cursor_sync(cx, cy);
-                                if last_cursor_push.elapsed() >= Duration::from_millis(12) {
-                                    if let Some(cid) = ctrl_id {
-                                        pending_cursor = None;
-                                        if let Some(mut ch) = rtc.channel(cid) {
-                                            let _ = ch.write(true, &pkt);
-                                            wrote_ctrl = true;
+                                if last_sent_cursor != Some(pkt) {
+                                    if last_cursor_push.elapsed() >= Duration::from_millis(12) {
+                                        if let Some(cid) = ctrl_id {
+                                            pending_cursor = None;
+                                            if let Some(mut ch) = rtc.channel(cid) {
+                                                let _ = ch.write(true, &pkt);
+                                                last_sent_cursor = Some(pkt);
+                                                wrote_ctrl = true;
+                                            }
+                                            last_cursor_push = Instant::now();
+                                        } else {
+                                            pending_cursor = Some(pkt);
                                         }
-                                        last_cursor_push = Instant::now();
                                     } else {
                                         pending_cursor = Some(pkt);
                                     }
-                                } else {
-                                    pending_cursor = Some(pkt);
                                 }
                             }
                         }
@@ -653,6 +657,7 @@ pub async fn start_rtc_session(
                                         pending_cursor = None;
                                         if let Some(mut ch) = rtc.channel(cid) {
                                             let _ = ch.write(true, &pkt);
+                                            last_sent_cursor = Some(pkt);
                                             wrote_ctrl = true;
                                         }
                                         last_cursor_push = Instant::now();
@@ -798,6 +803,7 @@ pub async fn start_rtc_session(
                         pending_cursor = None;
                         if let Some(mut ch) = rtc.channel(cid) {
                             let _ = ch.write(true, &pkt);
+                            last_sent_cursor = Some(pkt);
                         }
                         last_cursor_push = Instant::now();
                         next_timeout = drain_rtc_outputs(
@@ -1141,7 +1147,7 @@ pub async fn start_rtc_session(
                 res = cursor_rx.changed() => {
                     if res.is_ok() {
                         let pkt = *cursor_rx.borrow_and_update();
-                        if last_cursor_push.elapsed() >= Duration::from_millis(20) {
+                        if last_sent_cursor != Some(pkt) {
                             pending_cursor = Some(pkt);
                         }
                     }
