@@ -27,7 +27,7 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::Media::{timeBeginPeriod, timeEndPeriod};
 use windows::Win32::System::Threading::{
-    GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
+    GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL, THREAD_PRIORITY_BELOW_NORMAL,
 };
 use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CXSCREEN, SM_CYSCREEN};
 
@@ -359,6 +359,7 @@ impl DxgiCapturer {
                 let _ = mt.SetMultithreadProtected(true);
             }
             let dxgi_device: IDXGIDevice = device.cast().map_err(|e| e.to_string())?;
+            let _ = dxgi_device.SetGPUThreadPriority(5);
             let adapter = dxgi_device.GetAdapter().map_err(|e| e.to_string())?;
             let output = adapter.EnumOutputs(0).map_err(|e| e.to_string())?;
             let output1: IDXGIOutput1 = output.cast().map_err(|e| e.to_string())?;
@@ -673,7 +674,6 @@ impl DxgiCapturer {
     }
 }
 
-#[allow(dead_code)]
 pub fn apply_viewport_cap(dst_w: u32, dst_h: u32, max_w: u16, max_h: u16) -> (u32, u32) {
     if max_w == 0 && max_h == 0 {
         return ((dst_w & !1).max(16), (dst_h & !1).max(16));
@@ -831,7 +831,6 @@ pub struct TierProfile {
     pub allow_rtt_throttle: bool,
 }
 
-#[allow(dead_code)]
 pub fn scale_bitrate_for_dims(
     base_bitrate: u32,
     raw_w: u32,
@@ -1398,6 +1397,9 @@ pub fn spawn_screen_worker(controls: StreamControls) -> ScreenWorkerChannels {
         std::thread::Builder::new()
             .name("h264-gpu-encode".into())
             .spawn(move || {
+                unsafe {
+                    let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+                }
                 let mut h264_enc: Option<MfH264Encoder> = None;
                 let mut follow_up_at: Option<Instant> = None;
                 let mut last_bitrate_update = Instant::now() - Duration::from_secs(10);
@@ -1761,6 +1763,9 @@ pub fn spawn_screen_worker(controls: StreamControls) -> ScreenWorkerChannels {
     std::thread::Builder::new()
         .name("dxgi-capture".into())
         .spawn(move || {
+            unsafe {
+                let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+            }
             let mut dxgi = DxgiCapturer::new().ok();
             let mut gpu_conv: Option<GpuNv12Converter> = None;
             let mut curr_scaled = Vec::new();
@@ -2028,9 +2033,8 @@ pub fn spawn_screen_worker(controls: StreamControls) -> ScreenWorkerChannels {
                     let bwe_scale_pct = controls.bwe_scale_pct.load(Ordering::Relaxed).clamp(45, 100);
                     let target_bitrate =
                         compute_target_bitrate(base_br, min_br, bwe_now, bwe_scale_pct);
-                    controls
-                        .last_bitrate_kbps
-                        .store((target_bitrate / 1000).min(65535) as u16, Ordering::Relaxed);
+                    let max_cw = controls.max_client_w.load(Ordering::Relaxed);
+                    let max_ch = controls.max_client_h.load(Ordering::Relaxed);
 
                     if let Some(cap) = dxgi.as_mut() {
                         let dxgi_wait_ms: u32 =
@@ -2046,7 +2050,20 @@ pub fn spawn_screen_worker(controls: StreamControls) -> ScreenWorkerChannels {
                             |dev, ctx, tex, src_w, src_h| {
                             let capture_ts_90k =
                                 (stream_start.elapsed().as_micros() as u64 * 90) / 1000;
-                            let (dst_w, dst_h) = compute_scaled_dims(src_w, src_h, scale_pct);
+                            let (raw_dst_w, raw_dst_h) = compute_scaled_dims(src_w, src_h, scale_pct);
+                            let (dst_w, dst_h) =
+                                apply_viewport_cap(raw_dst_w, raw_dst_h, max_cw, max_ch);
+                            let eff_bitrate = scale_bitrate_for_dims(
+                                target_bitrate,
+                                raw_dst_w,
+                                raw_dst_h,
+                                dst_w,
+                                dst_h,
+                                min_br,
+                            );
+                            controls
+                                .last_bitrate_kbps
+                                .store((eff_bitrate / 1000).min(65535) as u16, Ordering::Relaxed);
                             if gpu_conv
                                 .as_ref()
                                 .map(|c| c.dst_dims() != (dst_w, dst_h))
@@ -2081,7 +2098,7 @@ pub fn spawn_screen_worker(controls: StreamControls) -> ScreenWorkerChannels {
                                 dst_w,
                                 dst_h,
                                 fps: eff_max_fps as u32,
-                                bitrate: target_bitrate,
+                                bitrate: eff_bitrate,
                                 force_idr: need_keyframe,
                                 rtc_on,
                                 capture_ts_90k,

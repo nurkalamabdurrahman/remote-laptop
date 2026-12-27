@@ -3,7 +3,7 @@ setlocal
 cd /d "%~dp0"
 
 echo ========================================================
-echo   PACKAGING REMOTE.LAPTOP v1.7.4 WINDOWS INSTALLER
+echo   PACKAGING REMOTE.LAPTOP v1.8.0 WINDOWS INSTALLER
 echo ========================================================
 
 if /I "%~1"=="--skip-build" (
@@ -51,14 +51,14 @@ if errorlevel 1 (
 )
 
 if not exist "dist" mkdir "dist" >nul 2>&1
-move /y "%TMP_OUT%\RemoteLaptop-Setup-1.7.4.exe" "dist\RemoteLaptop-Setup-1.7.4.exe" >nul
+move /y "%TMP_OUT%\RemoteLaptop-Setup-1.8.0.exe" "dist\RemoteLaptop-Setup-1.8.0.exe" >nul
 if errorlevel 1 (
   rmdir /s /q "%TMP_OUT%" >nul 2>&1
-  echo [ERROR] Gagal memindahkan installer ke dist\RemoteLaptop-Setup-1.7.4.exe! Tutup file jika sedang dibuka.
+  echo [ERROR] Gagal memindahkan installer ke dist\RemoteLaptop-Setup-1.8.0.exe! Tutup file jika sedang dibuka.
   exit /b 1
 )
 rmdir /s /q "%TMP_OUT%" >nul 2>&1
 
 echo.
-echo [SELESAI] Installer tersedia di: dist\RemoteLaptop-Setup-1.7.4.exe
+echo [SELESAI] Installer tersedia di: dist\RemoteLaptop-Setup-1.8.0.exe
 endlocal

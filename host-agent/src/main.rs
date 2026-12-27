@@ -569,6 +569,7 @@ async fn host_info_handler(
         .read()
         .map(|g| *g)
         .unwrap_or(ApprovalPolicy::AutoPin);
+    let usb_json = json_string_array(&fresh_net.usb_ips);
     let lan_json = json_string_array(&fresh_net.lan_ips);
     let ts_json = json_string_array(&fresh_net.tailscale_ips);
     let ipv6_json = json_string_array(&fresh_net.ipv6_ips);
@@ -650,7 +651,7 @@ async fn host_info_handler(
         .unwrap_or_else(|| "null".to_string());
 
     let body = format!(
-        "{{\"version\":\"{}\",\"autostart_enabled\":{},\"mode\":\"{}\",\"port\":{},\"https_port\":{},\"tailscale_dns\":{},\"tls_kind\":\"{}\",\"scheme\":\"{}\",\"token\":\"{}\",\"pin\":\"{}\",\"policy\":\"{}\",\"permissions\":{{\"screen\":{},\"mouse\":{},\"keyboard\":{},\"eco\":{},\"awake\":{}}},\"trusted_count\":{},\"trusted_devices\":{},\"firewall_ready\":{},\"tailscale_installed\":{},\"lan_ips\":{},\"tailscale_ips\":{},\"ipv6_ips\":{},\"public_host\":{},\"ice_servers\":{},\"active_session\":{},\"connected\":{},\"pending\":{},\"bytes_sent\":{},\"quality\":{},\"max_fps\":{}}}",
+        "{{\"version\":\"{}\",\"autostart_enabled\":{},\"mode\":\"{}\",\"port\":{},\"https_port\":{},\"tailscale_dns\":{},\"tls_kind\":\"{}\",\"scheme\":\"{}\",\"token\":\"{}\",\"pin\":\"{}\",\"policy\":\"{}\",\"permissions\":{{\"screen\":{},\"mouse\":{},\"keyboard\":{},\"eco\":{},\"awake\":{}}},\"trusted_count\":{},\"trusted_devices\":{},\"firewall_ready\":{},\"tailscale_installed\":{},\"usb_ips\":{},\"lan_ips\":{},\"tailscale_ips\":{},\"ipv6_ips\":{},\"public_host\":{},\"ice_servers\":{},\"active_session\":{},\"connected\":{},\"pending\":{},\"bytes_sent\":{},\"quality\":{},\"max_fps\":{}}}",
         APP_VERSION,
         state.autostart_enabled.load(Ordering::Relaxed),
         state.config.mode.as_str(),
@@ -671,6 +672,7 @@ async fn host_info_handler(
         trusted_json,
         firewall_ready,
         tailscale_installed,
+        usb_json,
         lan_json,
         ts_json,
         ipv6_json,
@@ -2921,6 +2923,7 @@ async fn main() {
     let tls_kind = auto_tls.as_ref().map(|t| t.cert_kind).unwrap_or("off");
 
     let initial_net = NetworkSnapshot {
+        usb_ips: config.usb_ips.clone(),
         lan_ips: config.lan_ips.clone(),
         tailscale_ips: config.tailscale_ips.clone(),
         ipv6_ips: config.ipv6_ips.clone(),
@@ -3029,6 +3032,9 @@ async fn main() {
     println!("  REMOTE.LAPTOP v{APP_VERSION} // PHONE PAIRING GATE (RUST)");
     println!("  SESSION PIN   : {}", config.session_pin);
     println!("  HOST CONSOLE  : {host_url}");
+    for ip in &config.usb_ips {
+        println!("  USB URL       : {scheme}://{ip}:{}/?pin={}", config.port, config.session_pin);
+    }
     if config.lan_ips.is_empty() {
         println!("  LOCAL WI-FI   : Not detected (127.0.0.1 active)");
     } else {

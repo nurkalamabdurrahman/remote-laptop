@@ -40,6 +40,7 @@ interface HostInfo {
   trusted_devices: TrustedDeviceInfo[];
   firewall_ready: boolean;
   tailscale_installed: boolean;
+  usb_ips?: string[];
   lan_ips: string[];
   tailscale_ips: string[];
   ipv6_ips?: string[];
@@ -53,7 +54,7 @@ interface HostInfo {
   max_fps: number;
 }
 
-type NetTab = 'local' | 'internet';
+type NetTab = 'local' | 'usb' | 'internet';
 
 function renderQrSvg(text: string): string {
   const qr = qrcode(0, 'M');
@@ -79,9 +80,12 @@ function esc(s: string): string {
 
 export function bootHostConsole(app: HTMLElement): void {
   const params = new URLSearchParams(window.location.search);
-  let activeTab: NetTab = params.get('tab') === 'internet' ? 'internet' : 'local';
+  const rawTab = params.get('tab');
+  let activeTab: NetTab =
+    rawTab === 'internet' ? 'internet' : rawTab === 'usb' ? 'usb' : 'local';
   let tabInitializedFromMode = params.has('tab');
   let selectedLanIp = '';
+  let selectedUsbIp = '';
   let selectedTsIp = '';
   let lastBytes = -1;
   let lastCheckTime = Date.now();
@@ -94,7 +98,7 @@ export function bootHostConsole(app: HTMLElement): void {
       <div class="gate-frame">
         <header class="gate-header">
           <div style="display: flex; align-items: center; gap: 10px; flex-wrap: wrap;">
-            <div class="mono gate-title" id="gate-title">REMOTE.LAPTOP · v1.7.4</div>
+            <div class="mono gate-title" id="gate-title">REMOTE.LAPTOP · v1.8.0</div>
             <span class="pill" id="host-summary-pill">Siap dihubungkan</span>
           </div>
           <button class="btn gate-rotate-btn" id="btn-rotate" type="button">↻ Ganti PIN</button>
@@ -107,8 +111,9 @@ export function bootHostConsole(app: HTMLElement): void {
               <div class="gate-card-title">1. Hubungkan HP lewat Browser</div>
 
               <div class="gate-tabs">
-                <button class="btn gate-tab btn-invert" id="tab-local" type="button">Wi-Fi Lokal (LAN)</button>
-                <button class="btn gate-tab" id="tab-internet" type="button">Internet (Tailscale)</button>
+                <button class="btn gate-tab btn-invert" id="tab-local" type="button">Wi-Fi Lokal</button>
+                <button class="btn gate-tab" id="tab-usb" type="button">USB Kabel</button>
+                <button class="btn gate-tab" id="tab-internet" type="button">Tailscale</button>
               </div>
 
               <div class="gate-status-row">
@@ -220,6 +225,7 @@ export function bootHostConsole(app: HTMLElement): void {
   const dataPill = document.getElementById('host-data-pill')!;
   const fwNotice = document.getElementById('firewall-notice')!;
   const tabLocal = document.getElementById('tab-local')!;
+  const tabUsb = document.getElementById('tab-usb')!;
   const tabInternet = document.getElementById('tab-internet')!;
   const ipChips = document.getElementById('ip-chips')!;
   const qrBox = document.getElementById('qr-box')!;
@@ -253,6 +259,7 @@ export function bootHostConsole(app: HTMLElement): void {
 
   const syncTabs = () => {
     tabLocal.classList.toggle('btn-invert', activeTab === 'local');
+    tabUsb.classList.toggle('btn-invert', activeTab === 'usb');
     tabInternet.classList.toggle('btn-invert', activeTab === 'internet');
   };
 
@@ -306,7 +313,10 @@ export function bootHostConsole(app: HTMLElement): void {
     permAwake.classList.toggle('btn-invert', info.permissions.awake);
     permAwake.textContent = `Tetap Menyala 24/7: ${info.permissions.awake ? 'Aktif' : 'Mati'}`;
 
-    fwNotice.style.display = activeTab === 'local' && !info.firewall_ready ? 'block' : 'none';
+    const usbIps = info.usb_ips || [];
+    tabUsb.textContent = usbIps.length > 0 ? 'USB Kabel ●' : 'USB Kabel';
+    fwNotice.style.display =
+      (activeTab === 'local' || activeTab === 'usb') && !info.firewall_ready ? 'block' : 'none';
 
     fwStatePill.textContent = info.firewall_ready ? 'Terbuka' : 'Tertutup';
     fwStatePill.className = info.firewall_ready ? 'pill live' : 'pill warn';
@@ -358,13 +368,25 @@ export function bootHostConsole(app: HTMLElement): void {
       internetTargets.push({ key: `ipv6:${ip6}`, label: `IPv6`, kind: 'ipv6', host: `[${ip6}]` });
     });
 
-    const ips = activeTab === 'local' ? info.lan_ips : internetTargets.map((t) => t.key);
+    const ips =
+      activeTab === 'local'
+        ? info.lan_ips
+        : activeTab === 'usb'
+          ? usbIps
+          : internetTargets.map((t) => t.key);
     let activeIp = '';
     let activeTarget: (typeof internetTargets)[number] | null = null;
     if (activeTab === 'local') {
       if (!ips.includes(selectedLanIp)) selectedLanIp = ips[0] || '';
       activeIp = selectedLanIp;
       netPill.textContent = activeIp ? `LAN Siap (${activeIp})` : 'Wi-Fi tidak terdeteksi';
+      netPill.className = activeIp ? 'pill live' : 'pill warn';
+    } else if (activeTab === 'usb') {
+      if (!ips.includes(selectedUsbIp)) selectedUsbIp = ips[0] || '';
+      activeIp = selectedUsbIp;
+      netPill.textContent = activeIp
+        ? `USB Siap (${activeIp} · <1 ms)`
+        : 'USB Tethering belum aktif';
       netPill.className = activeIp ? 'pill live' : 'pill warn';
     } else {
       if (!ips.includes(selectedTsIp)) selectedTsIp = ips[0] || '';
@@ -386,14 +408,15 @@ export function bootHostConsole(app: HTMLElement): void {
     }
 
     ipChips.innerHTML = '';
-    if (activeTab === 'local') {
+    if (activeTab === 'local' || activeTab === 'usb') {
       ips.forEach((ip) => {
         const chip = document.createElement('button');
         chip.type = 'button';
         chip.className = `btn btn-xs mono ${ip === activeIp ? 'btn-invert' : ''}`;
         chip.textContent = ip;
         chip.onclick = () => {
-          selectedLanIp = ip;
+          if (activeTab === 'usb') selectedUsbIp = ip;
+          else selectedLanIp = ip;
           renderState(info);
         };
         ipChips.appendChild(chip);
@@ -418,11 +441,35 @@ export function bootHostConsole(app: HTMLElement): void {
       currentCopyUrl = url;
       pairingUrlEl.textContent = url;
       pairingNoteEl.textContent = activeIp.startsWith('10.')
-        ? 'Tips: Hotspot HP Android kadang memblokir IP 10.x. Jika tidak tersambung, gunakan tab Internet (Tailscale) atau Wi-Fi router yang sama.'
+        ? 'Tips: Hotspot HP Android kadang memblokir IP 10.x. Jika tidak tersambung, gunakan tab USB Kabel atau Tailscale.'
         : 'Scan QR dengan kamera HP dan buka langsung di Chrome / browser HP. WebRTC UDP berjalan tanpa peringatan sertifikat.';
       if (url !== lastRenderedUrl) {
         lastRenderedUrl = url;
         qrBox.innerHTML = renderQrSvg(url);
+      }
+    } else if (activeTab === 'usb') {
+      if (!activeIp) {
+        lastRenderedUrl = '';
+        currentCopyUrl = '';
+        pairingUrlEl.textContent = 'USB Tethering belum terdeteksi.';
+        pairingNoteEl.textContent = '';
+        qrBox.innerHTML = `
+          <div class="url-guide">
+            <strong>Mode Kabel USB (&lt;1 ms, 0% jitter Wi-Fi):</strong><br/>
+            1. Colok HP ke laptop menggunakan kabel USB data.<br/>
+            2. Di HP, aktifkan <strong>Penambatan USB / USB Tethering</strong>.<br/>
+            3. Klik <strong>Refresh IP</strong> di bawah — QR otomatis muncul.
+          </div>
+        `;
+      } else {
+        const url = `${info.scheme}://${activeIp}:${info.port}/?pin=${info.pin}`;
+        currentCopyUrl = url;
+        pairingUrlEl.textContent = url;
+        pairingNoteEl.textContent = 'Kabel USB aktif — jalur langsung <1 ms tanpa jitter Wi-Fi atau internet.';
+        if (url !== lastRenderedUrl) {
+          lastRenderedUrl = url;
+          qrBox.innerHTML = renderQrSvg(url);
+        }
       }
     } else if (!activeTarget) {
       lastRenderedUrl = '';
@@ -558,6 +605,10 @@ export function bootHostConsole(app: HTMLElement): void {
 
   tabLocal.addEventListener('click', () => {
     activeTab = 'local';
+    if (latestInfo) renderState(latestInfo);
+  });
+  tabUsb.addEventListener('click', () => {
+    activeTab = 'usb';
     if (latestInfo) renderState(latestInfo);
   });
   tabInternet.addEventListener('click', () => {

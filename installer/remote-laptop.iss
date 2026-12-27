@@ -1,5 +1,5 @@
 #define MyAppName "REMOTE.LAPTOP"
-#define MyAppVersion "1.7.4"
+#define MyAppVersion "1.8.0"
 #define MyAppPublisher "REMOTE.LAPTOP"
 #define MyAppExeName "remote-laptop.exe"
 

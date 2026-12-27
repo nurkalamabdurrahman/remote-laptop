@@ -135,6 +135,7 @@ impl BindMode {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct NetworkSnapshot {
+    pub usb_ips: Vec<Ipv4Addr>,
     pub lan_ips: Vec<Ipv4Addr>,
     pub tailscale_ips: Vec<Ipv4Addr>,
     pub ipv6_ips: Vec<Ipv6Addr>,
@@ -155,6 +156,7 @@ pub struct AppConfig {
     pub public_host: Option<String>,
     pub ice_servers: Vec<String>,
     pub bind_addrs: Vec<SocketAddr>,
+    pub usb_ips: Vec<Ipv4Addr>,
     pub lan_ips: Vec<Ipv4Addr>,
     pub tailscale_ips: Vec<Ipv4Addr>,
     pub ipv6_ips: Vec<Ipv6Addr>,
@@ -749,7 +751,29 @@ pub fn score_lan_interface(name_lower: &str, ip: Ipv4Addr) -> i32 {
     score
 }
 
+pub fn is_usb_tether_adapter(name_lower: &str, ip: Ipv4Addr) -> bool {
+    if is_virtual_adapter_name(name_lower) || name_lower.contains("tailscale") {
+        return false;
+    }
+    const USB_KEYS: &[&str] = &[
+        "rndis",
+        "remote ndis",
+        "usb ethernet",
+        "usb networking",
+        "android",
+        "tether",
+        "apple mobile device ethernet",
+        "usb-to-ethernet",
+    ];
+    if USB_KEYS.iter().any(|kw| name_lower.contains(kw)) {
+        return true;
+    }
+    let oct = ip.octets();
+    oct[0] == 192 && oct[1] == 168 && oct[2] == 42
+}
+
 pub fn detect_network_ips() -> NetworkSnapshot {
+    let mut usb_ips: Vec<Ipv4Addr> = Vec::new();
     let mut lan_candidates: Vec<(i32, Ipv4Addr)> = Vec::new();
     let mut tailscale_ips: Vec<Ipv4Addr> = Vec::new();
     let mut ipv6_ips: Vec<Ipv6Addr> = Vec::new();
@@ -802,11 +826,17 @@ pub fn detect_network_ips() -> NetworkSnapshot {
                                     tailscale_ips.push(ip);
                                 }
                             } else if !virtual_iface && is_private_lan_ipv4(ip) {
-                                let score = score_lan_interface(&combined, ip);
-                                if score >= 0
-                                    && !lan_candidates.iter().any(|(_, existing)| *existing == ip)
-                                {
-                                    lan_candidates.push((score, ip));
+                                if is_usb_tether_adapter(&combined, ip) {
+                                    if !usb_ips.contains(&ip) {
+                                        usb_ips.push(ip);
+                                    }
+                                } else {
+                                    let score = score_lan_interface(&combined, ip);
+                                    if score >= 0
+                                        && !lan_candidates.iter().any(|(_, existing)| *existing == ip)
+                                    {
+                                        lan_candidates.push((score, ip));
+                                    }
                                 }
                             }
                         } else if (*sa).sa_family == AF_INET6 && !virtual_iface {
@@ -829,6 +859,7 @@ pub fn detect_network_ips() -> NetworkSnapshot {
     let lan_ips = lan_candidates.into_iter().map(|(_, ip)| ip).collect();
 
     NetworkSnapshot {
+        usb_ips,
         lan_ips,
         tailscale_ips,
         ipv6_ips,
@@ -930,6 +961,7 @@ pub fn load_config() -> AppConfig {
         public_host,
         ice_servers,
         bind_addrs,
+        usb_ips: net.usb_ips,
         lan_ips: net.lan_ips,
         tailscale_ips: net.tailscale_ips,
         ipv6_ips: net.ipv6_ips,
@@ -1042,5 +1074,37 @@ mod tests {
         assert!(s1.cpu_pct <= 100 && s2.cpu_pct <= 100);
         assert!(s1.ram_pct <= 100 && s2.ram_pct <= 100);
         assert!(s2.batt_pct <= 100 || s2.batt_pct == 255);
+    }
+
+    #[test]
+    fn test_usb_tether_adapter_detection() {
+        assert!(is_usb_tether_adapter(
+            "ethernet 2 remote ndis based internet sharing device",
+            Ipv4Addr::new(192, 168, 225, 10)
+        ));
+        assert!(is_usb_tether_adapter(
+            "usb ethernet/rndis gadget",
+            Ipv4Addr::new(10, 42, 0, 12)
+        ));
+        assert!(is_usb_tether_adapter(
+            "ethernet 3",
+            Ipv4Addr::new(192, 168, 42, 129)
+        ));
+        assert!(is_usb_tether_adapter(
+            "apple mobile device ethernet",
+            Ipv4Addr::new(172, 20, 10, 2)
+        ));
+        assert!(!is_usb_tether_adapter(
+            "wi-fi intel(r) wi-fi 6 ax201",
+            Ipv4Addr::new(192, 168, 1, 7)
+        ));
+        assert!(!is_usb_tether_adapter(
+            "virtualbox host-only network",
+            Ipv4Addr::new(192, 168, 42, 1)
+        ));
+        assert!(!is_usb_tether_adapter(
+            "tailscale tunnel",
+            Ipv4Addr::new(100, 87, 133, 98)
+        ));
     }
 }
