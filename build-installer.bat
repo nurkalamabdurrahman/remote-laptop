@@ -3,7 +3,7 @@ setlocal
 cd /d "%~dp0"
 
 echo ========================================================
-echo   PACKAGING REMOTE.LAPTOP v1.8.3 WINDOWS INSTALLER
+echo   PACKAGING REMOTE.LAPTOP v1.8.4 WINDOWS INSTALLER
 echo ========================================================
 
 if /I "%~1"=="--skip-build" (

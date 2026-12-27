@@ -55,6 +55,8 @@ export class KeyboardController {
   private open = false;
   private onToggleState?: (open: boolean) => void;
   private viewportSync: (() => void) | null = null;
+  private blurRelease: (() => void) | null = null;
+  private visRelease: (() => void) | null = null;
   private syncTimers: number[] = [];
 
   constructor(opts: {
@@ -344,6 +346,17 @@ export class KeyboardController {
     vv?.addEventListener('scroll', sync);
     window.addEventListener('resize', sync);
     document.addEventListener('fullscreenchange', sync);
+
+    const onBlur = () => {
+      if (this.stickyMods.size > 0) this.releaseAllSticky();
+    };
+    const onVisChange = () => {
+      if (document.hidden && this.stickyMods.size > 0) this.releaseAllSticky();
+    };
+    this.blurRelease = onBlur;
+    this.visRelease = onVisChange;
+    window.addEventListener('blur', onBlur);
+    document.addEventListener('visibilitychange', onVisChange);
   }
 
   public destroy(): void {
@@ -355,6 +368,14 @@ export class KeyboardController {
       window.removeEventListener('resize', this.viewportSync);
       document.removeEventListener('fullscreenchange', this.viewportSync);
       this.viewportSync = null;
+    }
+    if (this.blurRelease) {
+      window.removeEventListener('blur', this.blurRelease);
+      this.blurRelease = null;
+    }
+    if (this.visRelease) {
+      document.removeEventListener('visibilitychange', this.visRelease);
+      this.visRelease = null;
     }
     document.documentElement.style.removeProperty('--vv-height');
     this.releaseAllSticky();

@@ -3,7 +3,7 @@ setlocal
 cd /d "%~dp0"
 
 echo ========================================================
-echo   BUILD REMOTE.LAPTOP v1.8.3 (CLEAN WEB + HOST)
+echo   BUILD REMOTE.LAPTOP v1.8.4 (CLEAN WEB + HOST)
 echo ========================================================
 
 where npm >nul 2>&1

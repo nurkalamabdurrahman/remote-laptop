@@ -119,6 +119,7 @@ struct AppState {
     https_port: Option<u16>,
     tailscale_dns: Option<String>,
     tls_kind: &'static str,
+    host_csrf_token: String,
     auth_token: Arc<RwLock<String>>,
     session_pin: Arc<RwLock<String>>,
     approval_policy: Arc<RwLock<ApprovalPolicy>>,
@@ -148,19 +149,26 @@ struct AppState {
     tailscale_installed: Arc<AtomicBool>,
 }
 
-fn cancel_active_session(state: &AppState) -> bool {
+fn cancel_active_session(state: &AppState) -> Option<oneshot::Receiver<()>> {
     let _ = state.session_gen_tx.send_modify(|g| *g = g.wrapping_add(1));
-    let tx = {
+    let (tx, done_rx) = {
         let Ok(mut guard) = state.active_session_ctrl.lock() else {
-            return false;
+            return None;
         };
-        guard.as_mut().and_then(|s| s.cancel_tx.take())
+        match guard.as_mut() {
+            Some(s) => (s.cancel_tx.take(), s.done_rx.take()),
+            None => (None, None),
+        }
     };
     if let Some(tx) = tx {
         let _ = tx.send(());
-        true
-    } else {
-        false
+    }
+    done_rx
+}
+
+async fn cancel_active_session_and_wait(state: &AppState) {
+    if let Some(rx) = cancel_active_session(state) {
+        let _ = tokio::time::timeout(Duration::from_millis(400), rx).await;
     }
 }
 
@@ -193,14 +201,6 @@ fn find_trusted_by_token(state: &AppState, provided: &str) -> Option<TrustedDevi
     None
 }
 
-fn find_trusted_by_id(state: &AppState, device_id: &str) -> Option<TrustedDevice> {
-    if device_id.is_empty() {
-        return None;
-    }
-    let guard = state.trusted_devices.read().ok()?;
-    guard.iter().find(|d| d.id == device_id).cloned()
-}
-
 fn verify_secret(state: &AppState, provided: &str) -> bool {
     if provided.is_empty() {
         return false;
@@ -208,6 +208,110 @@ fn verify_secret(state: &AppState, provided: &str) -> bool {
     let tok = current_token(state);
     let pin = current_pin(state);
     verify_token(&tok, provided) || verify_token(&pin, provided)
+}
+
+fn is_loopback_origin(origin: &str) -> bool {
+    const PREFIXES: &[&str] = &[
+        "http://127.0.0.1",
+        "https://127.0.0.1",
+        "http://localhost",
+        "https://localhost",
+        "http://[::1]",
+        "https://[::1]",
+    ];
+    let lower = origin.trim().to_ascii_lowercase();
+    for prefix in PREFIXES {
+        if let Some(rest) = lower.strip_prefix(prefix) {
+            if rest.is_empty() || rest.starts_with(':') || rest.starts_with('/') {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn verify_host_admin_request(
+    state: &AppState,
+    peer_ip: IpAddr,
+    headers: &HeaderMap,
+) -> Result<(), Response> {
+    if !peer_ip.is_loopback() {
+        return Err((StatusCode::FORBIDDEN, "Host API is localhost-only").into_response());
+    }
+    if let Some(sfs) = headers.get("sec-fetch-site").and_then(|v| v.to_str().ok()) {
+        if sfs.trim().eq_ignore_ascii_case("cross-site") {
+            return Err(json_response(
+                StatusCode::FORBIDDEN,
+                "{\"ok\":false,\"error\":\"Cross-site request blocked\"}".to_string(),
+            ));
+        }
+    }
+    if let Some(origin) = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()) {
+        if !is_loopback_origin(origin) {
+            return Err(json_response(
+                StatusCode::FORBIDDEN,
+                "{\"ok\":false,\"error\":\"Cross-origin request blocked\"}".to_string(),
+            ));
+        }
+    }
+    let csrf = headers
+        .get("x-host-csrf")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .unwrap_or("");
+    if csrf.is_empty() || !verify_token(&state.host_csrf_token, csrf) {
+        return Err(json_response(
+            StatusCode::FORBIDDEN,
+            "{\"ok\":false,\"error\":\"Invalid or missing CSRF token\"}".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+fn authorize_client_api(
+    state: &AppState,
+    peer_ip: IpAddr,
+    headers: &HeaderMap,
+    params: &HashMap<String, String>,
+) -> Result<Option<TrustedDevice>, Response> {
+    if !check_pin_rate_limit(&state.pin_fail_tracker, peer_ip) {
+        return Err(json_response(
+            StatusCode::TOO_MANY_REQUESTS,
+            "{\"ok\":false,\"error\":\"Too many failed attempts\"}".to_string(),
+        ));
+    }
+    let secret = extract_secret(headers, params);
+    let Some(matched_trusted) = verify_secret_or_trusted(state, &secret) else {
+        record_pin_failure(&state.pin_fail_tracker, peer_ip);
+        return Err(json_response(
+            StatusCode::UNAUTHORIZED,
+            "{\"ok\":false,\"error\":\"Unauthorized\"}".to_string(),
+        ));
+    };
+    clear_pin_failure(&state.pin_fail_tracker, peer_ip);
+
+    let policy = state
+        .approval_policy
+        .read()
+        .map(|g| *g)
+        .unwrap_or(ApprovalPolicy::AutoPin);
+    if policy == ApprovalPolicy::ManualGate && matched_trusted.is_none() {
+        return Err(json_response(
+            StatusCode::FORBIDDEN,
+            "{\"ok\":false,\"error\":\"Manual Gate: host approval required on PC\"}".to_string(),
+        ));
+    }
+
+    if state.session_active.load(Ordering::SeqCst)
+        && !is_same_active_device(state, matched_trusted.as_ref(), &secret)
+    {
+        return Err(json_response(
+            StatusCode::CONFLICT,
+            "{\"ok\":false,\"error\":\"Single-Session Lock\"}".to_string(),
+        ));
+    }
+
+    Ok(matched_trusted)
 }
 
 /// Returns None if unauthorized; Some(Some(dev)) if matched permanent trusted device token;
@@ -230,8 +334,9 @@ fn upsert_trusted_device(
     device_id: &str,
     device_name: &str,
     ip: &str,
+    allow_existing: bool,
 ) -> TrustedDevice {
-    let resolved_id = if device_id.is_empty() {
+    let mut resolved_id = if device_id.is_empty() {
         format!("{}{}", random_req_id(), random_req_id())
     } else {
         device_id.to_owned()
@@ -239,16 +344,19 @@ fn upsert_trusted_device(
 
     if let Ok(mut guard) = state.trusted_devices.write() {
         if let Some(pos) = guard.iter().position(|d| d.id == resolved_id) {
-            let mut rec = guard.remove(pos);
-            if !device_name.is_empty() {
-                rec.device_name = device_name.to_owned();
+            if allow_existing {
+                let mut rec = guard.remove(pos);
+                if !device_name.is_empty() {
+                    rec.device_name = device_name.to_owned();
+                }
+                if !ip.is_empty() {
+                    rec.ip = ip.to_owned();
+                }
+                guard.insert(0, rec.clone());
+                save_trusted_devices(&guard);
+                return rec;
             }
-            if !ip.is_empty() {
-                rec.ip = ip.to_owned();
-            }
-            guard.insert(0, rec.clone());
-            save_trusted_devices(&guard);
-            return rec;
+            resolved_id = format!("{}{}", random_req_id(), random_req_id());
         }
 
         let permanent_token = format!("{}{}", generate_hex_token_32(), generate_hex_token_32());
@@ -274,7 +382,11 @@ fn upsert_trusted_device(
     }
 }
 
-fn is_same_active_device(state: &AppState, device_id: &str, provided_secret: &str) -> bool {
+fn is_same_active_device(
+    state: &AppState,
+    matched_trusted: Option<&TrustedDevice>,
+    provided_secret: &str,
+) -> bool {
     let guard = match state.connected_client.read() {
         Ok(g) => g,
         Err(_) => return false,
@@ -282,7 +394,9 @@ fn is_same_active_device(state: &AppState, device_id: &str, provided_secret: &st
     let Some(active) = guard.as_ref() else {
         return false;
     };
-    (!device_id.is_empty() && active.device_id == device_id)
+    matched_trusted
+        .map(|d| d.id == active.device_id)
+        .unwrap_or(false)
         || (!provided_secret.is_empty() && verify_token(&active.device_token, provided_secret))
 }
 
@@ -343,13 +457,40 @@ fn extract_secret(headers: &HeaderMap, params: &HashMap<String, String>) -> Stri
 }
 
 fn json_response_with_cookie(status: StatusCode, body: String, token: &str) -> Response {
-    let cookie = format!("rl_auth={token}; Path=/; Max-Age=31536000; SameSite=Lax");
+    let cookie = format!("rl_auth={token}; Path=/; Max-Age=31536000; SameSite=Lax; HttpOnly");
     Response::builder()
         .status(status)
         .header(header::CONTENT_TYPE, "application/json")
         .header(header::CACHE_CONTROL, "no-store")
+        .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
+        .header(header::X_FRAME_OPTIONS, "DENY")
+        .header(header::REFERRER_POLICY, "no-referrer")
         .header(header::SET_COOKIE, cookie)
         .body(Body::from(body))
+        .unwrap()
+}
+
+async fn logout_handler(headers: HeaderMap) -> Response {
+    if let Some(sfs) = headers.get("sec-fetch-site").and_then(|v| v.to_str().ok()) {
+        if sfs.trim().eq_ignore_ascii_case("cross-site") {
+            return json_response(
+                StatusCode::FORBIDDEN,
+                "{\"ok\":false,\"error\":\"Cross-site request blocked\"}".to_string(),
+            );
+        }
+    }
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "application/json")
+        .header(header::CACHE_CONTROL, "no-store")
+        .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
+        .header(header::X_FRAME_OPTIONS, "DENY")
+        .header(header::REFERRER_POLICY, "no-referrer")
+        .header(
+            header::SET_COOKIE,
+            "rl_auth=; Path=/; Max-Age=0; SameSite=Lax; HttpOnly",
+        )
+        .body(Body::from("{\"ok\":true}"))
         .unwrap()
 }
 
@@ -463,18 +604,9 @@ async fn rtc_config_handler(
     Query(params): Query<HashMap<String, String>>,
     State(state): State<AppState>,
 ) -> Response {
-    if !check_pin_rate_limit(&state.pin_fail_tracker, peer_ip) {
-        return json_response(
-            StatusCode::TOO_MANY_REQUESTS,
-            "{\"error\":\"Too many failed attempts\"}".to_string(),
-        );
+    if let Err(resp) = authorize_client_api(&state, peer_ip, &headers, &params) {
+        return resp;
     }
-    let secret = extract_secret(&headers, &params);
-    if verify_secret_or_trusted(&state, &secret).is_none() {
-        record_pin_failure(&state.pin_fail_tracker, peer_ip);
-        return json_response(StatusCode::UNAUTHORIZED, "{\"error\":\"Unauthorized\"}".to_string());
-    }
-    clear_pin_failure(&state.pin_fail_tracker, peer_ip);
     let ice_json = ice_servers_to_json(&state.config.ice_servers);
     json_response(StatusCode::OK, format!("{{\"ice_servers\":{ice_json}}}"))
 }
@@ -484,6 +616,9 @@ fn json_response(status: StatusCode, body: String) -> Response {
         .status(status)
         .header(header::CONTENT_TYPE, "application/json")
         .header(header::CACHE_CONTROL, "no-store")
+        .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
+        .header(header::X_FRAME_OPTIONS, "DENY")
+        .header(header::REFERRER_POLICY, "no-referrer")
         .body(Body::from(body))
         .unwrap()
 }
@@ -505,6 +640,9 @@ async fn static_handler(Extension(PeerIp(peer_ip)): Extension<PeerIp>, uri: Uri)
         return Response::builder()
             .status(StatusCode::OK)
             .header(header::CONTENT_TYPE, mime.as_ref())
+            .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
+            .header(header::X_FRAME_OPTIONS, "DENY")
+            .header(header::REFERRER_POLICY, "no-referrer")
             .body(Body::from(file.data))
             .unwrap();
     }
@@ -513,6 +651,9 @@ async fn static_handler(Extension(PeerIp(peer_ip)): Extension<PeerIp>, uri: Uri)
         return Response::builder()
             .status(StatusCode::OK)
             .header(header::CONTENT_TYPE, "text/html; charset=utf-8")
+            .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
+            .header(header::X_FRAME_OPTIONS, "DENY")
+            .header(header::REFERRER_POLICY, "no-referrer")
             .body(Body::from(index.data))
             .unwrap();
     }
@@ -651,8 +792,9 @@ async fn host_info_handler(
         .unwrap_or_else(|| "null".to_string());
 
     let body = format!(
-        "{{\"version\":\"{}\",\"autostart_enabled\":{},\"mode\":\"{}\",\"port\":{},\"https_port\":{},\"tailscale_dns\":{},\"tls_kind\":\"{}\",\"scheme\":\"{}\",\"token\":\"{}\",\"pin\":\"{}\",\"policy\":\"{}\",\"permissions\":{{\"screen\":{},\"mouse\":{},\"keyboard\":{},\"eco\":{},\"awake\":{}}},\"trusted_count\":{},\"trusted_devices\":{},\"firewall_ready\":{},\"tailscale_installed\":{},\"usb_ips\":{},\"lan_ips\":{},\"tailscale_ips\":{},\"ipv6_ips\":{},\"public_host\":{},\"ice_servers\":{},\"active_session\":{},\"connected\":{},\"pending\":{},\"bytes_sent\":{},\"quality\":{},\"max_fps\":{}}}",
+        "{{\"version\":\"{}\",\"csrf_token\":\"{}\",\"autostart_enabled\":{},\"mode\":\"{}\",\"port\":{},\"https_port\":{},\"tailscale_dns\":{},\"tls_kind\":\"{}\",\"scheme\":\"{}\",\"token\":\"{}\",\"pin\":\"{}\",\"policy\":\"{}\",\"permissions\":{{\"screen\":{},\"mouse\":{},\"keyboard\":{},\"eco\":{},\"awake\":{}}},\"trusted_count\":{},\"trusted_devices\":{},\"firewall_ready\":{},\"tailscale_installed\":{},\"usb_ips\":{},\"lan_ips\":{},\"tailscale_ips\":{},\"ipv6_ips\":{},\"public_host\":{},\"ice_servers\":{},\"active_session\":{},\"connected\":{},\"pending\":{},\"bytes_sent\":{},\"quality\":{},\"max_fps\":{}}}",
         APP_VERSION,
+        state.host_csrf_token,
         state.autostart_enabled.load(Ordering::Relaxed),
         state.config.mode.as_str(),
         state.config.port,
@@ -691,10 +833,11 @@ async fn host_info_handler(
 
 async fn rotate_token_handler(
     Extension(PeerIp(peer_ip)): Extension<PeerIp>,
+    headers: HeaderMap,
     State(state): State<AppState>,
 ) -> Response {
-    if !peer_ip.is_loopback() {
-        return (StatusCode::FORBIDDEN, "Host API is localhost-only").into_response();
+    if let Err(resp) = verify_host_admin_request(&state, peer_ip, &headers) {
+        return resp;
     }
 
     // Lock PIN while any phone (LAN or Internet) is connected
@@ -727,11 +870,12 @@ async fn rotate_token_handler(
 
 async fn revoke_device_handler(
     Extension(PeerIp(peer_ip)): Extension<PeerIp>,
+    headers: HeaderMap,
     Query(params): Query<HashMap<String, String>>,
     State(state): State<AppState>,
 ) -> Response {
-    if !peer_ip.is_loopback() {
-        return (StatusCode::FORBIDDEN, "Host API is localhost-only").into_response();
+    if let Err(resp) = verify_host_admin_request(&state, peer_ip, &headers) {
+        return resp;
     }
     let target_id = params.get("id").map(String::as_str).unwrap_or("");
     if !target_id.is_empty() {
@@ -752,7 +896,7 @@ async fn revoke_device_handler(
                 .and_then(|g| g.as_ref().map(|c| c.device_id == target_id))
                 .unwrap_or(false);
             if should_kick {
-                cancel_active_session(&state);
+                cancel_active_session_and_wait(&state).await;
             }
         }
     }
@@ -761,10 +905,11 @@ async fn revoke_device_handler(
 
 async fn revoke_all_handler(
     Extension(PeerIp(peer_ip)): Extension<PeerIp>,
+    headers: HeaderMap,
     State(state): State<AppState>,
 ) -> Response {
-    if !peer_ip.is_loopback() {
-        return (StatusCode::FORBIDDEN, "Host API is localhost-only").into_response();
+    if let Err(resp) = verify_host_admin_request(&state, peer_ip, &headers) {
+        return resp;
     }
     if let Ok(mut guard) = state.trusted_devices.write() {
         guard.clear();
@@ -773,17 +918,18 @@ async fn revoke_all_handler(
     if let Ok(mut guard) = state.pending_requests.write() {
         guard.clear();
     }
-    cancel_active_session(&state);
+    cancel_active_session_and_wait(&state).await;
     json_response(StatusCode::OK, "{\"ok\":true}".to_string())
 }
 
 async fn policy_handler(
     Extension(PeerIp(peer_ip)): Extension<PeerIp>,
+    headers: HeaderMap,
     Query(params): Query<HashMap<String, String>>,
     State(state): State<AppState>,
 ) -> Response {
-    if !peer_ip.is_loopback() {
-        return (StatusCode::FORBIDDEN, "Host API is localhost-only").into_response();
+    if let Err(resp) = verify_host_admin_request(&state, peer_ip, &headers) {
+        return resp;
     }
 
     let next = match params.get("policy").map(String::as_str) {
@@ -804,11 +950,12 @@ async fn policy_handler(
 
 async fn permissions_handler(
     Extension(PeerIp(peer_ip)): Extension<PeerIp>,
+    headers: HeaderMap,
     Query(params): Query<HashMap<String, String>>,
     State(state): State<AppState>,
 ) -> Response {
-    if !peer_ip.is_loopback() {
-        return (StatusCode::FORBIDDEN, "Host API is localhost-only").into_response();
+    if let Err(resp) = verify_host_admin_request(&state, peer_ip, &headers) {
+        return resp;
     }
 
     if let Some(v) = params.get("screen") {
@@ -845,11 +992,12 @@ async fn permissions_handler(
 
 async fn approve_handler(
     Extension(PeerIp(peer_ip)): Extension<PeerIp>,
+    headers: HeaderMap,
     Query(params): Query<HashMap<String, String>>,
     State(state): State<AppState>,
 ) -> Response {
-    if !peer_ip.is_loopback() {
-        return (StatusCode::FORBIDDEN, "Host API is localhost-only").into_response();
+    if let Err(resp) = verify_host_admin_request(&state, peer_ip, &headers) {
+        return resp;
     }
     let mut approved_info: Option<(String, String, String)> = None;
     if let Some(id) = params.get("id") {
@@ -861,18 +1009,19 @@ async fn approve_handler(
         }
     }
     if let Some((dev_id, dev_name, ip)) = approved_info {
-        let _ = upsert_trusted_device(&state, &dev_id, &dev_name, &ip);
+        let _ = upsert_trusted_device(&state, &dev_id, &dev_name, &ip, true);
     }
     json_response(StatusCode::OK, "{\"ok\":true}".to_string())
 }
 
 async fn deny_handler(
     Extension(PeerIp(peer_ip)): Extension<PeerIp>,
+    headers: HeaderMap,
     Query(params): Query<HashMap<String, String>>,
     State(state): State<AppState>,
 ) -> Response {
-    if !peer_ip.is_loopback() {
-        return (StatusCode::FORBIDDEN, "Host API is localhost-only").into_response();
+    if let Err(resp) = verify_host_admin_request(&state, peer_ip, &headers) {
+        return resp;
     }
     if let Some(id) = params.get("id") {
         if let Ok(mut guard) = state.pending_requests.write() {
@@ -886,11 +1035,12 @@ async fn deny_handler(
 
 async fn firewall_handler(
     Extension(PeerIp(peer_ip)): Extension<PeerIp>,
+    headers: HeaderMap,
     Query(params): Query<HashMap<String, String>>,
     State(state): State<AppState>,
 ) -> Response {
-    if !peer_ip.is_loopback() {
-        return (StatusCode::FORBIDDEN, "Host API is localhost-only").into_response();
+    if let Err(resp) = verify_host_admin_request(&state, peer_ip, &headers) {
+        return resp;
     }
 
     let enable = match params
@@ -945,11 +1095,12 @@ async fn firewall_handler(
 
 async fn autostart_handler(
     Extension(PeerIp(peer_ip)): Extension<PeerIp>,
+    headers: HeaderMap,
     Query(params): Query<HashMap<String, String>>,
     State(state): State<AppState>,
 ) -> Response {
-    if !peer_ip.is_loopback() {
-        return (StatusCode::FORBIDDEN, "Host API is localhost-only").into_response();
+    if let Err(resp) = verify_host_admin_request(&state, peer_ip, &headers) {
+        return resp;
     }
     let enable = match params
         .get("action")
@@ -1040,21 +1191,9 @@ async fn files_list_handler(
     Query(params): Query<HashMap<String, String>>,
     State(state): State<AppState>,
 ) -> Response {
-    if !check_pin_rate_limit(&state.pin_fail_tracker, peer_ip) {
-        return json_response(
-            StatusCode::TOO_MANY_REQUESTS,
-            "{\"ok\":false,\"error\":\"Too many failed attempts\"}".to_string(),
-        );
+    if let Err(resp) = authorize_client_api(&state, peer_ip, &headers, &params) {
+        return resp;
     }
-    let secret = extract_secret(&headers, &params);
-    if verify_secret_or_trusted(&state, &secret).is_none() {
-        record_pin_failure(&state.pin_fail_tracker, peer_ip);
-        return json_response(
-            StatusCode::UNAUTHORIZED,
-            "{\"ok\":false,\"error\":\"Unauthorized\"}".to_string(),
-        );
-    }
-    clear_pin_failure(&state.pin_fail_tracker, peer_ip);
 
     let res = tokio::task::spawn_blocking(|| {
         let dir = remote_files_dir();
@@ -1068,6 +1207,9 @@ async fn files_list_handler(
                     continue;
                 }
                 let name = entry.file_name().to_string_lossy().into_owned();
+                if name.starts_with(".upload.part.") {
+                    continue;
+                }
                 let mod_ms = meta
                     .modified()
                     .ok()
@@ -1120,21 +1262,33 @@ async fn files_upload_handler(
 ) -> Response {
     use std::io::Write;
 
-    if !check_pin_rate_limit(&state.pin_fail_tracker, peer_ip) {
-        return json_response(
-            StatusCode::TOO_MANY_REQUESTS,
-            "{\"ok\":false,\"error\":\"Too many failed attempts\"}".to_string(),
-        );
+    struct PartFileGuard(Option<std::path::PathBuf>);
+    impl PartFileGuard {
+        fn disarm(&mut self) {
+            self.0 = None;
+        }
     }
-    let secret = extract_secret(&headers, &params);
-    if verify_secret_or_trusted(&state, &secret).is_none() {
-        record_pin_failure(&state.pin_fail_tracker, peer_ip);
-        return json_response(
-            StatusCode::UNAUTHORIZED,
-            "{\"ok\":false,\"error\":\"Unauthorized\"}".to_string(),
-        );
+    impl Drop for PartFileGuard {
+        fn drop(&mut self) {
+            if let Some(p) = self.0.take() {
+                if std::fs::remove_file(&p).is_err() && p.exists() {
+                    // On Windows a concurrent spawn_blocking write may briefly hold the handle.
+                    std::thread::spawn(move || {
+                        for delay_ms in [60u64, 200u64] {
+                            std::thread::sleep(Duration::from_millis(delay_ms));
+                            if !p.exists() || std::fs::remove_file(&p).is_ok() {
+                                break;
+                            }
+                        }
+                    });
+                }
+            }
+        }
     }
-    clear_pin_failure(&state.pin_fail_tracker, peer_ip);
+
+    if let Err(resp) = authorize_client_api(&state, peer_ip, &headers, &params) {
+        return resp;
+    }
 
     let raw_name = params
         .get("name")
@@ -1168,6 +1322,8 @@ async fn files_upload_handler(
         }
     };
 
+    // Declare guard BEFORE file handle so file drops/closes before remove_file on Windows.
+    let mut part_guard = PartFileGuard(Some(part_path.clone()));
     let mut file_opt = Some(file);
     let mut total_bytes: usize = 0;
     let mut stream = body.into_data_stream();
@@ -1177,11 +1333,6 @@ async fn files_upload_handler(
             Ok(c) => c,
             Err(err) => {
                 drop(file_opt.take());
-                let p = part_path.clone();
-                let _ = tokio::task::spawn_blocking(move || {
-                    let _ = std::fs::remove_file(p);
-                })
-                .await;
                 return json_response(
                     StatusCode::INTERNAL_SERVER_ERROR,
                     format!("{{\"ok\":false,\"error\":\"{}\"}}", json_escape(&err.to_string())),
@@ -1191,11 +1342,6 @@ async fn files_upload_handler(
         total_bytes = total_bytes.saturating_add(chunk.len());
         if total_bytes > MAX_UPLOAD_BYTES {
             drop(file_opt.take());
-            let p = part_path.clone();
-            let _ = tokio::task::spawn_blocking(move || {
-                let _ = std::fs::remove_file(p);
-            })
-            .await;
             return json_response(
                 StatusCode::PAYLOAD_TOO_LARGE,
                 "{\"ok\":false,\"error\":\"Ukuran file maksimal 100 MB\"}".to_string(),
@@ -1211,22 +1357,12 @@ async fn files_upload_handler(
             Ok((f, Ok(()))) => file_opt = Some(f),
             Ok((f, Err(err))) => {
                 drop(f);
-                let p = part_path.clone();
-                let _ = tokio::task::spawn_blocking(move || {
-                    let _ = std::fs::remove_file(p);
-                })
-                .await;
                 return json_response(
                     StatusCode::INTERNAL_SERVER_ERROR,
                     format!("{{\"ok\":false,\"error\":\"{}\"}}", json_escape(&err)),
                 );
             }
             Err(err) => {
-                let p = part_path.clone();
-                let _ = tokio::task::spawn_blocking(move || {
-                    let _ = std::fs::remove_file(p);
-                })
-                .await;
                 return json_response(
                     StatusCode::INTERNAL_SERVER_ERROR,
                     format!("{{\"ok\":false,\"error\":\"{}\"}}", json_escape(&err.to_string())),
@@ -1288,13 +1424,16 @@ async fn files_upload_handler(
     .unwrap_or_else(|e| Err(e.to_string()));
 
     match finalize_res {
-        Ok(saved_name) => json_response(
-            StatusCode::OK,
-            format!(
-                "{{\"ok\":true,\"name\":\"{}\",\"size\":{total_bytes}}}",
-                json_escape(&saved_name)
-            ),
-        ),
+        Ok(saved_name) => {
+            part_guard.disarm();
+            json_response(
+                StatusCode::OK,
+                format!(
+                    "{{\"ok\":true,\"name\":\"{}\",\"size\":{total_bytes}}}",
+                    json_escape(&saved_name)
+                ),
+            )
+        }
         Err(err) => json_response(
             StatusCode::INTERNAL_SERVER_ERROR,
             format!("{{\"ok\":false,\"error\":\"{}\"}}", json_escape(&err)),
@@ -1310,21 +1449,9 @@ async fn files_download_handler(
 ) -> Response {
     use std::io::Read;
 
-    if !check_pin_rate_limit(&state.pin_fail_tracker, peer_ip) {
-        return json_response(
-            StatusCode::TOO_MANY_REQUESTS,
-            "{\"ok\":false,\"error\":\"Too many failed attempts\"}".to_string(),
-        );
+    if let Err(resp) = authorize_client_api(&state, peer_ip, &headers, &params) {
+        return resp;
     }
-    let secret = extract_secret(&headers, &params);
-    if verify_secret_or_trusted(&state, &secret).is_none() {
-        record_pin_failure(&state.pin_fail_tracker, peer_ip);
-        return json_response(
-            StatusCode::UNAUTHORIZED,
-            "{\"ok\":false,\"error\":\"Unauthorized\"}".to_string(),
-        );
-    }
-    clear_pin_failure(&state.pin_fail_tracker, peer_ip);
 
     let raw_name = params.get("name").map(String::as_str).unwrap_or("");
     let Some(clean_name) = sanitize_filename(raw_name) else {
@@ -1381,6 +1508,9 @@ async fn files_download_handler(
                 .status(StatusCode::OK)
                 .header(header::CONTENT_TYPE, "application/octet-stream")
                 .header(header::CONTENT_LENGTH, file_len.to_string())
+                .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
+                .header(header::X_FRAME_OPTIONS, "DENY")
+                .header(header::REFERRER_POLICY, "no-referrer")
                 .header(
                     header::CONTENT_DISPOSITION,
                     build_content_disposition(&dl_name),
@@ -1401,21 +1531,9 @@ async fn clipboard_get_handler(
     Query(params): Query<HashMap<String, String>>,
     State(state): State<AppState>,
 ) -> Response {
-    if !check_pin_rate_limit(&state.pin_fail_tracker, peer_ip) {
-        return json_response(
-            StatusCode::TOO_MANY_REQUESTS,
-            "{\"ok\":false,\"error\":\"Too many failed attempts\"}".to_string(),
-        );
+    if let Err(resp) = authorize_client_api(&state, peer_ip, &headers, &params) {
+        return resp;
     }
-    let secret = extract_secret(&headers, &params);
-    if verify_secret_or_trusted(&state, &secret).is_none() {
-        record_pin_failure(&state.pin_fail_tracker, peer_ip);
-        return json_response(
-            StatusCode::UNAUTHORIZED,
-            "{\"ok\":false,\"error\":\"Unauthorized\"}".to_string(),
-        );
-    }
-    clear_pin_failure(&state.pin_fail_tracker, peer_ip);
     if !state.permissions.allow_keyboard.load(Ordering::Relaxed) {
         return json_response(
             StatusCode::FORBIDDEN,
@@ -1444,21 +1562,9 @@ async fn clipboard_set_handler(
     State(state): State<AppState>,
     body: String,
 ) -> Response {
-    if !check_pin_rate_limit(&state.pin_fail_tracker, peer_ip) {
-        return json_response(
-            StatusCode::TOO_MANY_REQUESTS,
-            "{\"ok\":false,\"error\":\"Too many failed attempts\"}".to_string(),
-        );
+    if let Err(resp) = authorize_client_api(&state, peer_ip, &headers, &params) {
+        return resp;
     }
-    let secret = extract_secret(&headers, &params);
-    if verify_secret_or_trusted(&state, &secret).is_none() {
-        record_pin_failure(&state.pin_fail_tracker, peer_ip);
-        return json_response(
-            StatusCode::UNAUTHORIZED,
-            "{\"ok\":false,\"error\":\"Unauthorized\"}".to_string(),
-        );
-    }
-    clear_pin_failure(&state.pin_fail_tracker, peer_ip);
     if !state.permissions.allow_keyboard.load(Ordering::Relaxed) {
         return json_response(
             StatusCode::FORBIDDEN,
@@ -1502,21 +1608,9 @@ async fn system_lock_handler(
     Query(params): Query<HashMap<String, String>>,
     State(state): State<AppState>,
 ) -> Response {
-    if !check_pin_rate_limit(&state.pin_fail_tracker, peer_ip) {
-        return json_response(
-            StatusCode::TOO_MANY_REQUESTS,
-            "{\"ok\":false,\"error\":\"Too many failed attempts\"}".to_string(),
-        );
+    if let Err(resp) = authorize_client_api(&state, peer_ip, &headers, &params) {
+        return resp;
     }
-    let secret = extract_secret(&headers, &params);
-    if verify_secret_or_trusted(&state, &secret).is_none() {
-        record_pin_failure(&state.pin_fail_tracker, peer_ip);
-        return json_response(
-            StatusCode::UNAUTHORIZED,
-            "{\"ok\":false,\"error\":\"Unauthorized\"}".to_string(),
-        );
-    }
-    clear_pin_failure(&state.pin_fail_tracker, peer_ip);
     if !state.permissions.allow_keyboard.load(Ordering::Relaxed) {
         return json_response(
             StatusCode::FORBIDDEN,
@@ -1531,11 +1625,12 @@ async fn system_lock_handler(
 
 async fn tailscale_handler(
     Extension(PeerIp(peer_ip)): Extension<PeerIp>,
+    headers: HeaderMap,
     Query(params): Query<HashMap<String, String>>,
     State(state): State<AppState>,
 ) -> Response {
-    if !peer_ip.is_loopback() {
-        return (StatusCode::FORBIDDEN, "Host API is localhost-only").into_response();
+    if let Err(resp) = verify_host_admin_request(&state, peer_ip, &headers) {
+        return resp;
     }
 
     let enable = match params
@@ -1594,13 +1689,14 @@ async fn tailscale_handler(
 
 async fn disconnect_handler(
     Extension(PeerIp(peer_ip)): Extension<PeerIp>,
+    headers: HeaderMap,
     State(state): State<AppState>,
 ) -> Response {
-    if !peer_ip.is_loopback() {
-        return (StatusCode::FORBIDDEN, "Host API is localhost-only").into_response();
+    if let Err(resp) = verify_host_admin_request(&state, peer_ip, &headers) {
+        return resp;
     }
 
-    cancel_active_session(&state);
+    cancel_active_session_and_wait(&state).await;
     json_response(StatusCode::OK, "{\"ok\":true}".to_string())
 }
 
@@ -1624,18 +1720,15 @@ async fn auth_check_handler(
     };
     clear_pin_failure(&state.pin_fail_tracker, peer_ip);
 
-    let device_id = sanitize_device_id(params.get("device_id").map(String::as_str));
-    let eff_device_id = if device_id.is_empty() {
-        matched_trusted
-            .as_ref()
-            .map(|d| d.id.clone())
-            .unwrap_or_default()
+    let raw_device_id = sanitize_device_id(params.get("device_id").map(String::as_str));
+    let mut eff_device_id = if let Some(ref dev) = matched_trusted {
+        dev.id.clone()
     } else {
-        device_id
+        raw_device_id
     };
 
     if state.session_active.load(Ordering::SeqCst)
-        && !is_same_active_device(&state, &eff_device_id, &secret)
+        && !is_same_active_device(&state, matched_trusted.as_ref(), &secret)
     {
         return (
             StatusCode::CONFLICT,
@@ -1651,11 +1744,16 @@ async fn auth_check_handler(
         .read()
         .map(|g| *g)
         .unwrap_or(ApprovalPolicy::AutoPin);
-    let already_trusted =
-        matched_trusted.is_some() || find_trusted_by_id(&state, &eff_device_id).is_some();
+    let already_trusted = matched_trusted.is_some();
 
     if policy == ApprovalPolicy::AutoPin || already_trusted {
-        let dev = upsert_trusted_device(&state, &eff_device_id, &device, &peer_str);
+        let dev = upsert_trusted_device(
+            &state,
+            &eff_device_id,
+            &device,
+            &peer_str,
+            matched_trusted.is_some(),
+        );
         return json_response_with_cookie(
             StatusCode::OK,
             format!(
@@ -1671,9 +1769,13 @@ async fn auth_check_handler(
     if let Some(req_id) = params.get("req_id").filter(|s| !s.is_empty()) {
         if let Ok(guard) = state.pending_requests.read() {
             if let Some(entry) = guard.get(req_id) {
+                if !eff_device_id.is_empty() && eff_device_id != entry.device_id {
+                    return json_response(StatusCode::FORBIDDEN, "{\"status\":\"denied\"}".to_string());
+                }
+                let bound_id = entry.device_id.clone();
                 return match entry.status {
                     PendingStatus::Approved => {
-                        let dev = upsert_trusted_device(&state, &eff_device_id, &device, &peer_str);
+                        let dev = upsert_trusted_device(&state, &bound_id, &device, &peer_str, true);
                         json_response_with_cookie(
                             StatusCode::OK,
                             format!(
@@ -1690,14 +1792,28 @@ async fn auth_check_handler(
                     }
                     PendingStatus::Pending => json_response(
                         StatusCode::ACCEPTED,
-                        format!("{{\"status\":\"pending\",\"req_id\":\"{}\"}}", json_escape(req_id)),
+                        format!(
+                            "{{\"status\":\"pending\",\"req_id\":\"{}\",\"device_id\":\"{}\"}}",
+                            json_escape(req_id),
+                            json_escape(&bound_id)
+                        ),
                     ),
                 };
             }
         }
     }
 
+    // Prevent unauthenticated PIN callers from registering a pending request under an existing trusted device ID
+    if eff_device_id.is_empty() {
+        eff_device_id = format!("{}{}", random_req_id(), random_req_id());
+    } else if let Ok(guard) = state.trusted_devices.read() {
+        if guard.iter().any(|d| d.id == eff_device_id) {
+            eff_device_id = format!("{}{}", random_req_id(), random_req_id());
+        }
+    }
+
     let id = random_req_id();
+    let assigned_id = eff_device_id.clone();
     if let Ok(mut guard) = state.pending_requests.write() {
         if guard.len() > 32 {
             guard.clear();
@@ -1716,7 +1832,10 @@ async fn auth_check_handler(
 
     json_response(
         StatusCode::ACCEPTED,
-        format!("{{\"status\":\"pending\",\"req_id\":\"{id}\"}}"),
+        format!(
+            "{{\"status\":\"pending\",\"req_id\":\"{id}\",\"device_id\":\"{}\"}}",
+            json_escape(&assigned_id)
+        ),
     )
 }
 
@@ -1742,11 +1861,8 @@ async fn ws_handler(
     clear_pin_failure(&state.pin_fail_tracker, peer_ip);
 
     let raw_device_id = sanitize_device_id(params.get("device_id").map(String::as_str));
-    let eff_device_id = if raw_device_id.is_empty() {
-        matched_trusted
-            .as_ref()
-            .map(|d| d.id.clone())
-            .unwrap_or_default()
+    let eff_device_id = if let Some(ref dev) = matched_trusted {
+        dev.id.clone()
     } else {
         raw_device_id
     };
@@ -1758,27 +1874,30 @@ async fn ws_handler(
         .read()
         .map(|g| *g)
         .unwrap_or(ApprovalPolicy::AutoPin);
-    let already_trusted =
-        matched_trusted.is_some() || find_trusted_by_id(&state, &eff_device_id).is_some();
+    let already_trusted = matched_trusted.is_some();
+    let mut approved_device_id: Option<String> = None;
 
     if policy == ApprovalPolicy::ManualGate && !already_trusted {
-        let approved = params
-            .get("req_id")
-            .and_then(|id| {
-                state
-                    .pending_requests
-                    .write()
-                    .ok()
-                    .and_then(|mut guard| match guard.get(id).map(|r| r.status) {
-                        Some(PendingStatus::Approved) => {
-                            guard.remove(id);
-                            Some(true)
-                        }
-                        _ => None,
-                    })
-            })
-            .unwrap_or(false);
-        if !approved {
+        approved_device_id = params.get("req_id").and_then(|id| {
+            state
+                .pending_requests
+                .write()
+                .ok()
+                .and_then(|mut guard| {
+                    let ok = matches!(guard.get(id).map(|r| r.status), Some(PendingStatus::Approved));
+                    if !ok {
+                        return None;
+                    }
+                    let req = guard.get(id)?;
+                    if !eff_device_id.is_empty() && eff_device_id != req.device_id {
+                        return None;
+                    }
+                    let dev_id = req.device_id.clone();
+                    guard.remove(id);
+                    Some(dev_id)
+                })
+        });
+        if approved_device_id.is_none() {
             return (
                 StatusCode::FORBIDDEN,
                 "Manual Gate: host approval required on PC",
@@ -1787,7 +1906,9 @@ async fn ws_handler(
         }
     }
 
-    let trusted = upsert_trusted_device(&state, &eff_device_id, &device, &peer_str);
+    let upsert_id = approved_device_id.as_deref().unwrap_or(&eff_device_id);
+    let allow_existing = matched_trusted.is_some() || approved_device_id.is_some();
+    let trusted = upsert_trusted_device(&state, upsert_id, &device, &peer_str, allow_existing);
     let client = ConnectedClient {
         ip: peer_str,
         device: trusted.device_name,
@@ -1813,7 +1934,10 @@ async fn ws_handler(
         };
 
         if let Some(existing) = ctrl_guard.as_mut() {
-            let same_device = (!eff_device_id.is_empty() && existing.client.device_id == eff_device_id)
+            let same_device = matched_trusted
+                .as_ref()
+                .map(|d| d.id == existing.client.device_id)
+                .unwrap_or(false)
                 || (!secret.is_empty() && verify_token(&existing.client.device_token, &secret));
             if !same_device {
                 conflict = true;
@@ -1890,11 +2014,8 @@ async fn rtc_offer_handler(
     clear_pin_failure(&state.pin_fail_tracker, peer_ip);
 
     let raw_device_id = sanitize_device_id(params.get("device_id").map(String::as_str));
-    let eff_device_id = if raw_device_id.is_empty() {
-        matched_trusted
-            .as_ref()
-            .map(|d| d.id.clone())
-            .unwrap_or_default()
+    let eff_device_id = if let Some(ref dev) = matched_trusted {
+        dev.id.clone()
     } else {
         raw_device_id
     };
@@ -1906,27 +2027,30 @@ async fn rtc_offer_handler(
         .read()
         .map(|g| *g)
         .unwrap_or(ApprovalPolicy::AutoPin);
-    let already_trusted =
-        matched_trusted.is_some() || find_trusted_by_id(&state, &eff_device_id).is_some();
+    let already_trusted = matched_trusted.is_some();
+    let mut approved_device_id: Option<String> = None;
 
     if policy == ApprovalPolicy::ManualGate && !already_trusted {
-        let approved = params
-            .get("req_id")
-            .and_then(|id| {
-                state
-                    .pending_requests
-                    .write()
-                    .ok()
-                    .and_then(|mut guard| match guard.get(id).map(|r| r.status) {
-                        Some(PendingStatus::Approved) => {
-                            guard.remove(id);
-                            Some(true)
-                        }
-                        _ => None,
-                    })
-            })
-            .unwrap_or(false);
-        if !approved {
+        approved_device_id = params.get("req_id").and_then(|id| {
+            state
+                .pending_requests
+                .write()
+                .ok()
+                .and_then(|mut guard| {
+                    let ok = matches!(guard.get(id).map(|r| r.status), Some(PendingStatus::Approved));
+                    if !ok {
+                        return None;
+                    }
+                    let req = guard.get(id)?;
+                    if !eff_device_id.is_empty() && eff_device_id != req.device_id {
+                        return None;
+                    }
+                    let dev_id = req.device_id.clone();
+                    guard.remove(id);
+                    Some(dev_id)
+                })
+        });
+        if approved_device_id.is_none() {
             return json_response(
                 StatusCode::FORBIDDEN,
                 "{\"error\":\"Manual Gate: host approval required on PC\"}".to_string(),
@@ -1941,7 +2065,9 @@ async fn rtc_offer_handler(
         return json_response(StatusCode::BAD_REQUEST, "{\"error\":\"SDP must be UTF-8\"}".to_string());
     };
 
-    let trusted = upsert_trusted_device(&state, &eff_device_id, &device, &peer_str);
+    let upsert_id = approved_device_id.as_deref().unwrap_or(&eff_device_id);
+    let allow_existing = matched_trusted.is_some() || approved_device_id.is_some();
+    let trusted = upsert_trusted_device(&state, upsert_id, &device, &peer_str, allow_existing);
     let client = ConnectedClient {
         ip: peer_str,
         device: trusted.device_name,
@@ -1964,7 +2090,10 @@ async fn rtc_offer_handler(
             );
         };
         if let Some(existing) = ctrl_guard.as_mut() {
-            let same_device = (!eff_device_id.is_empty() && existing.client.device_id == eff_device_id)
+            let same_device = matched_trusted
+                .as_ref()
+                .map(|d| d.id == existing.client.device_id)
+                .unwrap_or(false)
                 || (!secret.is_empty() && verify_token(&existing.client.device_token, &secret));
             if !same_device {
                 conflict = true;
@@ -2051,19 +2180,9 @@ async fn input_ws_handler(
     Query(params): Query<HashMap<String, String>>,
     State(state): State<AppState>,
 ) -> Response {
-    if !check_pin_rate_limit(&state.pin_fail_tracker, peer_ip) {
-        return (
-            StatusCode::TOO_MANY_REQUESTS,
-            "Too many failed PIN attempts. Wait 60s.",
-        )
-            .into_response();
+    if let Err(resp) = authorize_client_api(&state, peer_ip, &headers, &params) {
+        return resp;
     }
-    let secret = extract_secret(&headers, &params);
-    if verify_secret_or_trusted(&state, &secret).is_none() {
-        record_pin_failure(&state.pin_fail_tracker, peer_ip);
-        return (StatusCode::UNAUTHORIZED, "Unauthorized: invalid PIN/token").into_response();
-    }
-    clear_pin_failure(&state.pin_fail_tracker, peer_ip);
     ws.on_upgrade(move |socket| handle_input_socket(socket, state))
 }
 
@@ -2273,19 +2392,9 @@ async fn audio_ws_handler(
     Query(params): Query<HashMap<String, String>>,
     State(state): State<AppState>,
 ) -> Response {
-    if !check_pin_rate_limit(&state.pin_fail_tracker, peer_ip) {
-        return (
-            StatusCode::TOO_MANY_REQUESTS,
-            "Too many failed PIN attempts. Wait 60s.",
-        )
-            .into_response();
+    if let Err(resp) = authorize_client_api(&state, peer_ip, &headers, &params) {
+        return resp;
     }
-    let secret = extract_secret(&headers, &params);
-    if verify_secret_or_trusted(&state, &secret).is_none() {
-        record_pin_failure(&state.pin_fail_tracker, peer_ip);
-        return (StatusCode::UNAUTHORIZED, "Unauthorized: invalid PIN/token").into_response();
-    }
-    clear_pin_failure(&state.pin_fail_tracker, peer_ip);
     ws.on_upgrade(move |socket| handle_audio_socket(socket, state))
 }
 
@@ -2408,18 +2517,9 @@ async fn audio_devices_handler(
     Query(params): Query<HashMap<String, String>>,
     State(state): State<AppState>,
 ) -> Response {
-    if !check_pin_rate_limit(&state.pin_fail_tracker, peer_ip) {
-        return json_response(
-            StatusCode::TOO_MANY_REQUESTS,
-            "{\"error\":\"Too many failed attempts\"}".to_string(),
-        );
+    if let Err(resp) = authorize_client_api(&state, peer_ip, &headers, &params) {
+        return resp;
     }
-    let secret = extract_secret(&headers, &params);
-    if verify_secret_or_trusted(&state, &secret).is_none() {
-        record_pin_failure(&state.pin_fail_tracker, peer_ip);
-        return json_response(StatusCode::UNAUTHORIZED, "{\"error\":\"Unauthorized\"}".to_string());
-    }
-    clear_pin_failure(&state.pin_fail_tracker, peer_ip);
     let body = build_audio_devices_json(&state, None).await;
     json_response(StatusCode::OK, body)
 }
@@ -2430,18 +2530,9 @@ async fn audio_select_handler(
     Query(params): Query<HashMap<String, String>>,
     State(state): State<AppState>,
 ) -> Response {
-    if !check_pin_rate_limit(&state.pin_fail_tracker, peer_ip) {
-        return json_response(
-            StatusCode::TOO_MANY_REQUESTS,
-            "{\"error\":\"Too many failed attempts\"}".to_string(),
-        );
+    if let Err(resp) = authorize_client_api(&state, peer_ip, &headers, &params) {
+        return resp;
     }
-    let secret = extract_secret(&headers, &params);
-    if verify_secret_or_trusted(&state, &secret).is_none() {
-        record_pin_failure(&state.pin_fail_tracker, peer_ip);
-        return json_response(StatusCode::UNAUTHORIZED, "{\"error\":\"Unauthorized\"}".to_string());
-    }
-    clear_pin_failure(&state.pin_fail_tracker, peer_ip);
     let target = params
         .get("target")
         .map(|s| s.trim().to_string())
@@ -2535,6 +2626,7 @@ async fn handle_socket(
                 self.state.audio_controls.ultra_eco.store(false, Ordering::Relaxed);
                 self.state.audio_controls.enabled.store(false, Ordering::SeqCst);
                 restore_laptop_mute_if_needed(&self.state.audio_controls);
+                input::release_stuck_inputs();
                 self.state.session_active.store(false, Ordering::SeqCst);
                 if let Ok(mut g) = self.state.connected_client.write() {
                     *g = None;
@@ -2902,10 +2994,7 @@ async fn main() {
                 ));
                 if config.open_browser {
                     let url = format!("http://127.0.0.1:{}/host", config.port);
-                    let mut cmd = std::process::Command::new("cmd");
-                    cmd.args(["/C", "start", "", &url]);
-                    std::os::windows::process::CommandExt::creation_flags(&mut cmd, 0x0800_0000);
-                    let _ = cmd.spawn();
+                    tray::open_url_in_browser(&url);
                 }
                 return;
             }
@@ -2930,6 +3019,7 @@ async fn main() {
         config.port,
         config.tls_cert.as_deref(),
         config.tls_key.as_deref(),
+        &config.usb_ips,
         &config.lan_ips,
         &config.tailscale_ips,
         &config.ipv6_ips,
@@ -2953,6 +3043,7 @@ async fn main() {
         https_port,
         tailscale_dns: tailscale_dns.clone(),
         tls_kind,
+        host_csrf_token: generate_hex_token_32(),
         auth_token: Arc::new(RwLock::new(config.auth_token.clone())),
         session_pin: Arc::new(RwLock::new(config.session_pin.clone())),
         approval_policy: Arc::new(RwLock::new(ApprovalPolicy::AutoPin)),
@@ -3003,6 +3094,7 @@ async fn main() {
         .route("/api/approve", post(approve_handler))
         .route("/api/deny", post(deny_handler))
         .route("/api/disconnect", post(disconnect_handler))
+        .route("/api/logout", post(logout_handler))
         .route("/api/check", get(auth_check_handler))
         .route("/api/audio/devices", get(audio_devices_handler))
         .route("/api/audio/select", post(audio_select_handler))
@@ -3213,10 +3305,7 @@ async fn main() {
     }
 
     if config.open_browser {
-        let mut cmd = std::process::Command::new("cmd");
-        cmd.args(["/C", "start", "", &host_url]);
-        std::os::windows::process::CommandExt::creation_flags(&mut cmd, 0x0800_0000);
-        let _ = cmd.spawn();
+        tray::open_url_in_browser(&host_url);
     }
 
     tokio::select! {

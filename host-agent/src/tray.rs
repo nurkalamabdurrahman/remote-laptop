@@ -158,9 +158,9 @@ fn build_tooltip(st: &TrayState) -> String {
     }
 }
 
-fn open_url_in_browser(url: &str) {
-    let _ = std::process::Command::new("cmd")
-        .args(["/C", "start", "", url])
+pub fn open_url_in_browser(url: &str) {
+    let _ = std::process::Command::new("rundll32.exe")
+        .args(["url.dll,FileProtocolHandler", url])
         .creation_flags(CREATE_NO_WINDOW)
         .spawn();
 }

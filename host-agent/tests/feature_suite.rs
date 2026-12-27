@@ -138,28 +138,30 @@ fn shared_test_file_path() -> Option<PathBuf> {
 
 struct ServerGuard {
     child: Child,
+    csrf_token: String,
 }
 
 impl Drop for ServerGuard {
     fn drop(&mut self) {
-        let _ = http_req("POST", "/api/disconnect", &[], &[]);
-        let _ = http_req("POST", "/api/policy?policy=auto", &[], &[]);
+        let hdr = [("X-Host-Csrf", self.csrf_token.as_str())];
+        let _ = http_req("POST", "/api/disconnect", &hdr, &[]);
+        let _ = http_req("POST", "/api/policy?policy=auto", &hdr, &[]);
         let _ = http_req(
             "POST",
             "/api/permissions?screen=1&mouse=1&keyboard=1&eco=0&awake=1",
-            &[],
+            &hdr,
             &[],
         );
         let _ = http_req(
             "POST",
             &format!("/api/revoke-device?id={TEST_DEV_A}"),
-            &[],
+            &hdr,
             &[],
         );
         let _ = http_req(
             "POST",
             &format!("/api/revoke-device?id={TEST_DEV_B}"),
-            &[],
+            &hdr,
             &[],
         );
         if let Some(p) = shared_test_file_path() {
@@ -239,7 +241,10 @@ fn test_all_app_features_end_to_end() {
         .stderr(Stdio::null())
         .spawn()
         .expect("spawn remote-laptop test server");
-    let _guard = ServerGuard { child };
+    let mut guard = ServerGuard {
+        child,
+        csrf_token: String::new(),
+    };
 
     // Wait for server startup
     let start = Instant::now();
@@ -258,17 +263,29 @@ fn test_all_app_features_end_to_end() {
 
     let version = json_str_field(&info_body, "version").expect("version field");
     let pin = json_str_field(&info_body, "pin").expect("pin field");
+    let csrf_token = json_str_field(&info_body, "csrf_token").expect("csrf_token field");
+    assert!(!csrf_token.is_empty(), "csrf_token must not be empty");
+    guard.csrf_token = csrf_token.clone();
+    let csrf_hdr = [("X-Host-Csrf", csrf_token.as_str())];
     assert_eq!(version, env!("CARGO_PKG_VERSION"));
 
-    // 1. Static UI & Host Console
+    // 1. Static UI, Host Console & Security Headers
     let root = http_req("GET", "/", &[], &[]).expect("GET /");
     assert_eq!(root.status, 200);
     assert!(root.text().contains("<div id=\"app\"></div>"));
+    assert_eq!(
+        root.headers.get("x-content-type-options").map(String::as_str),
+        Some("nosniff")
+    );
+    assert_eq!(
+        root.headers.get("x-frame-options").map(String::as_str),
+        Some("DENY")
+    );
     let host_html = http_req("GET", "/host", &[], &[]).expect("GET /host");
     assert_eq!(host_html.status, 200);
-    println!("[PASS] 1/7 Static UI & Host Console (v{version})");
+    println!("[PASS] 1/7 Static UI, Host Console & Security Headers (v{version})");
 
-    // 2. Auth / PIN / Cookie / Invalid PIN
+    // 2. Auth, PIN, Trusted Token, HttpOnly Cookie & Logout
     let bad = http_req("GET", "/api/check?token=000000&device_id=bad-dev", &[], &[])
         .expect("bad auth");
     assert_eq!(bad.status, 401);
@@ -280,7 +297,19 @@ fn test_all_app_features_end_to_end() {
     )
     .expect("valid auth");
     assert_eq!(ok_auth.status, 200);
-    assert!(ok_auth.headers.contains_key("set-cookie"));
+    let set_cookie = ok_auth
+        .headers
+        .get("set-cookie")
+        .map(String::as_str)
+        .expect("Set-Cookie header");
+    assert!(
+        set_cookie.contains("HttpOnly"),
+        "expected HttpOnly in Set-Cookie: {set_cookie}"
+    );
+    assert_eq!(
+        ok_auth.headers.get("x-content-type-options").map(String::as_str),
+        Some("nosniff")
+    );
     let dev_token = json_str_field(&ok_auth.text(), "token").expect("trusted device token");
     let cookie_hdr = format!("rl_auth={dev_token}");
     let cookie_check = http_req(
@@ -291,15 +320,65 @@ fn test_all_app_features_end_to_end() {
     )
     .expect("cookie auth");
     assert_eq!(cookie_check.status, 200);
-    println!("[PASS] 2/7 Auth, PIN, Trusted Token & Cookie");
+    let logout_resp = http_req("POST", "/api/logout", &[], &[]).expect("POST /api/logout");
+    assert_eq!(logout_resp.status, 200);
+    let logout_cookie = logout_resp
+        .headers
+        .get("set-cookie")
+        .map(String::as_str)
+        .expect("logout Set-Cookie");
+    assert!(logout_cookie.contains("Max-Age=0"), "logout must expire cookie: {logout_cookie}");
+    assert!(logout_cookie.contains("HttpOnly"), "logout cookie must include HttpOnly: {logout_cookie}");
+    println!("[PASS] 2/7 Auth, PIN, Trusted Token, HttpOnly Cookie & Logout");
 
-    // 3. Permissions & Manual Gate Approve/Deny
+    // 3. CSRF Block, Permissions & Manual Gate Approve/Deny + Anti-Spoofing
+    // Admin POST without X-Host-Csrf must be blocked
     assert_eq!(
         http_req("POST", "/api/policy?policy=manual", &[], &[])
             .unwrap()
             .status,
+        403
+    );
+    // Admin POST with cross-origin Origin header must be blocked even with valid CSRF token
+    assert_eq!(
+        http_req(
+            "POST",
+            "/api/policy?policy=manual",
+            &[("X-Host-Csrf", csrf_token.as_str()), ("Origin", "https://evil.example")],
+            &[],
+        )
+        .unwrap()
+        .status,
+        403
+    );
+    assert_eq!(
+        http_req("POST", "/api/policy?policy=manual", &csrf_hdr, &[])
+            .unwrap()
+            .status,
         200
     );
+    // ManualGate must block raw PIN on non-WS endpoints
+    assert_eq!(
+        http_req("GET", &format!("/api/clipboard?token={pin}"), &[], &[])
+            .unwrap()
+            .status,
+        403
+    );
+    assert_eq!(
+        http_req("GET", &format!("/api/files/list?token={pin}"), &[], &[])
+            .unwrap()
+            .status,
+        403
+    );
+    // Spoofing trusted device_id={TEST_DEV_A} with only raw PIN must NOT bypass ManualGate
+    let spoof_gate = http_req(
+        "GET",
+        &format!("/api/check?token={pin}&device=Spoof&device_id={TEST_DEV_A}"),
+        &[],
+        &[],
+    )
+    .expect("spoof gate check");
+    assert_eq!(spoof_gate.status, 202);
     let pending = http_req(
         "GET",
         &format!("/api/check?token={pin}&device=GateTest&device_id={TEST_DEV_B}"),
@@ -310,7 +389,7 @@ fn test_all_app_features_end_to_end() {
     assert_eq!(pending.status, 202);
     let req_id = json_str_field(&pending.text(), "req_id").expect("req_id");
     assert_eq!(
-        http_req("POST", &format!("/api/deny?id={req_id}"), &[], &[])
+        http_req("POST", &format!("/api/deny?id={req_id}"), &csrf_hdr, &[])
             .unwrap()
             .status,
         200
@@ -324,7 +403,7 @@ fn test_all_app_features_end_to_end() {
     .unwrap();
     assert_eq!(denied.status, 403);
     assert_eq!(
-        http_req("POST", "/api/policy?policy=auto", &[], &[])
+        http_req("POST", "/api/policy?policy=auto", &csrf_hdr, &[])
             .unwrap()
             .status,
         200
@@ -333,7 +412,7 @@ fn test_all_app_features_end_to_end() {
         http_req(
             "POST",
             "/api/permissions?screen=1&mouse=1&keyboard=0",
-            &[],
+            &csrf_hdr,
             &[]
         )
         .unwrap()
@@ -347,16 +426,16 @@ fn test_all_app_features_end_to_end() {
         403
     );
     assert_eq!(
-        http_req("POST", "/api/permissions?keyboard=1", &[], &[])
+        http_req("POST", "/api/permissions?keyboard=1", &csrf_hdr, &[])
             .unwrap()
             .status,
         200
     );
-    println!("[PASS] 3/7 Permissions & Manual Gate Approve/Deny");
+    println!("[PASS] 3/7 CSRF, Permissions & Manual Gate Approve/Deny + Anti-Spoofing");
 
     // 4. WebRTC H.264 + Opus + DataChannel, UDP Takeover & Single-Session Lock
     let sdp = build_sdp_offer();
-    let offer_a = format!("/api/rtc/offer?token={pin}&device=SuiteA&device_id={TEST_DEV_A}");
+    let offer_a = format!("/api/rtc/offer?token={dev_token}&device=SuiteA&device_id={TEST_DEV_A}");
     let rtc1 = http_req("POST", &offer_a, &[("Content-Type", "application/sdp")], sdp.as_bytes())
         .expect("rtc offer 1");
     assert_eq!(rtc1.status, 200);
@@ -370,7 +449,7 @@ fn test_all_app_features_end_to_end() {
         "expected UDP port {TEST_UDP_PORT} in SDP answer 1"
     );
 
-    // Immediate same-device takeover must synchronously rebind UDP 18090
+    // Immediate same-device takeover with trusted dev_token must synchronously rebind UDP 18090
     let rtc2 = http_req("POST", &offer_a, &[("Content-Type", "application/sdp")], sdp.as_bytes())
         .expect("rtc takeover 2");
     assert_eq!(rtc2.status, 200);
@@ -379,21 +458,42 @@ fn test_all_app_features_end_to_end() {
         "expected UDP port {TEST_UDP_PORT} preserved after takeover"
     );
 
-    // Single-Session Lock rejects a different device while active
+    // Spoofing active device_id with raw PIN must be rejected (409)
+    let offer_spoof = format!("/api/rtc/offer?token={pin}&device=SpoofA&device_id={TEST_DEV_A}");
+    assert_eq!(
+        http_req("POST", &offer_spoof, &[("Content-Type", "application/sdp")], sdp.as_bytes())
+            .expect("rtc spoof check")
+            .status,
+        409
+    );
+
+    // Single-Session Lock rejects a different device while active (both RTC and action API)
     let offer_b = format!("/api/rtc/offer?token={pin}&device=SuiteB&device_id={TEST_DEV_B}");
     let rtc_lock = http_req("POST", &offer_b, &[("Content-Type", "application/sdp")], sdp.as_bytes())
         .expect("rtc lock check");
     assert_eq!(rtc_lock.status, 409);
-
-    // PIN rotation is locked while a phone is connected
     assert_eq!(
-        http_req("POST", "/api/rotate-token", &[], &[])
+        http_req("GET", &format!("/api/clipboard?token={pin}"), &[], &[])
             .unwrap()
             .status,
         409
     );
     assert_eq!(
-        http_req("POST", "/api/disconnect", &[], &[])
+        http_req("GET", &format!("/api/clipboard?token={dev_token}"), &[], &[])
+            .unwrap()
+            .status,
+        200
+    );
+
+    // PIN rotation is locked while a phone is connected
+    assert_eq!(
+        http_req("POST", "/api/rotate-token", &csrf_hdr, &[])
+            .unwrap()
+            .status,
+        409
+    );
+    assert_eq!(
+        http_req("POST", "/api/disconnect", &csrf_hdr, &[])
             .unwrap()
             .status,
         200
@@ -584,7 +684,132 @@ fn test_all_app_features_end_to_end() {
     if let Some(p) = shared_test_file_path() {
         let _ = std::fs::remove_file(p);
     }
-    println!("[PASS] 7/7 Streaming File Drop (128 KB, cookie auth, dedup, UTF-8 RFC 5987, traversal block)");
+    println!("[PASS] 7/8 Streaming File Drop (128 KB, cookie auth, dedup, UTF-8 RFC 5987, traversal block)");
+
+    // 8. Regression: Cross-Site Logout Block + Logout -> Re-login (AutoPin & ManualGate)
+    assert_eq!(
+        http_req("POST", "/api/logout", &[("Sec-Fetch-Site", "cross-site")], &[])
+            .unwrap()
+            .status,
+        403
+    );
+
+    // 8a. AutoPin: re-login with stale device_id must NOT lock out the re-logged-in phone
+    let relogin_auth = http_req(
+        "GET",
+        &format!("/api/check?token={pin}&device=ReloginA&device_id={TEST_DEV_A}"),
+        &[],
+        &[],
+    )
+    .expect("autopin relogin check");
+    assert_eq!(relogin_auth.status, 200);
+    let relogin_text = relogin_auth.text();
+    let relogin_token = json_str_field(&relogin_text, "token").expect("relogin token");
+    let relogin_dev_id = json_str_field(&relogin_text, "device_id").expect("relogin device_id");
+    assert_ne!(relogin_dev_id, TEST_DEV_A, "PIN relogin must issue a fresh device_id");
+    assert_ne!(relogin_token, dev_token, "PIN relogin must not disclose old device token");
+
+    // Even if client still sends stale device_id={TEST_DEV_A}, server must bind to matched_trusted.id
+    let offer_relogin = format!("/api/rtc/offer?token={relogin_token}&device=ReloginA&device_id={TEST_DEV_A}");
+    let rtc_relogin = http_req(
+        "POST",
+        &offer_relogin,
+        &[("Content-Type", "application/sdp")],
+        sdp.as_bytes(),
+    )
+    .expect("rtc relogin");
+    assert_eq!(rtc_relogin.status, 200);
+    assert_eq!(
+        http_req("GET", &format!("/api/clipboard?token={relogin_token}"), &[], &[])
+            .unwrap()
+            .status,
+        200,
+        "re-logged-in phone must NOT be locked out by its own session"
+    );
+    assert_eq!(
+        http_req("GET", &format!("/api/clipboard?token={dev_token}"), &[], &[])
+            .unwrap()
+            .status,
+        409,
+        "old trusted device must not hijack re-logged-in session"
+    );
+    assert_eq!(
+        http_req("POST", "/api/disconnect", &csrf_hdr, &[])
+            .unwrap()
+            .status,
+        200
+    );
+
+    // 8b. ManualGate: re-login with colliding device_id returns assigned device_id and stays 202 Pending
+    assert_eq!(
+        http_req("POST", "/api/policy?policy=manual", &csrf_hdr, &[])
+            .unwrap()
+            .status,
+        200
+    );
+    let mg_req = http_req(
+        "GET",
+        &format!("/api/check?token={pin}&device=ManualRelogin&device_id={TEST_DEV_A}"),
+        &[],
+        &[],
+    )
+    .expect("manual gate relogin");
+    assert_eq!(mg_req.status, 202);
+    let mg_body = mg_req.text();
+    let mg_req_id = json_str_field(&mg_body, "req_id").expect("mg req_id");
+    let mg_assigned_id = json_str_field(&mg_body, "device_id").expect("mg assigned device_id");
+    assert_ne!(mg_assigned_id, TEST_DEV_A, "ManualGate must not collide with existing trusted ID");
+
+    let mg_poll_pending = http_req(
+        "GET",
+        &format!("/api/check?token={pin}&device=ManualRelogin&device_id={mg_assigned_id}&req_id={mg_req_id}"),
+        &[],
+        &[],
+    )
+    .expect("manual gate pending poll");
+    assert_eq!(mg_poll_pending.status, 202, "poll with assigned device_id must stay 202 Pending");
+
+    assert_eq!(
+        http_req("POST", &format!("/api/approve?id={mg_req_id}"), &csrf_hdr, &[])
+            .unwrap()
+            .status,
+        200
+    );
+    let mg_poll_ok = http_req(
+        "GET",
+        &format!("/api/check?token={pin}&device=ManualRelogin&device_id={mg_assigned_id}&req_id={mg_req_id}"),
+        &[],
+        &[],
+    )
+    .expect("manual gate approved poll");
+    assert_eq!(mg_poll_ok.status, 200);
+    let mg_token = json_str_field(&mg_poll_ok.text(), "token").expect("mg token");
+    assert_eq!(
+        http_req("GET", &format!("/api/clipboard?token={mg_token}"), &[], &[])
+            .unwrap()
+            .status,
+        200
+    );
+
+    assert_eq!(
+        http_req("POST", "/api/policy?policy=auto", &csrf_hdr, &[])
+            .unwrap()
+            .status,
+        200
+    );
+    let _ = http_req(
+        "POST",
+        &format!("/api/revoke-device?id={relogin_dev_id}"),
+        &csrf_hdr,
+        &[],
+    );
+    let _ = http_req(
+        "POST",
+        &format!("/api/revoke-device?id={mg_assigned_id}"),
+        &csrf_hdr,
+        &[],
+    );
+    println!("[PASS] 8/8 Regression: Cross-Site Logout + Logout->Relogin (AutoPin & ManualGate)");
 }
 
 #[test]

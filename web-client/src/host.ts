@@ -19,6 +19,7 @@ interface TrustedDeviceInfo {
 
 interface HostInfo {
   version?: string;
+  csrf_token?: string;
   autostart_enabled?: boolean;
   mode: 'local' | 'internet' | 'both';
   port: number;
@@ -91,6 +92,7 @@ export function bootHostConsole(app: HTMLElement): void {
   let lastCheckTime = Date.now();
   let lastRenderedUrl = '';
   let currentCopyUrl = '';
+  let hostCsrfToken = '';
   let latestInfo: HostInfo | null = null;
 
   app.innerHTML = `
@@ -98,7 +100,7 @@ export function bootHostConsole(app: HTMLElement): void {
       <div class="gate-frame">
         <header class="gate-header">
           <div style="display: flex; align-items: center; gap: 10px; flex-wrap: wrap;">
-            <div class="mono gate-title" id="gate-title">REMOTE.LAPTOP · v1.8.3</div>
+            <div class="mono gate-title" id="gate-title">REMOTE.LAPTOP · v1.8.4</div>
             <span class="pill" id="host-summary-pill">Siap dihubungkan</span>
           </div>
           <button class="btn gate-rotate-btn" id="btn-rotate" type="button">↻ Ganti PIN</button>
@@ -268,7 +270,18 @@ export function bootHostConsole(app: HTMLElement): void {
     if (btn?.disabled) return;
     if (btn) btn.disabled = true;
     try {
-      await fetch(url, { method: 'POST' });
+      if (!hostCsrfToken) await refreshInfo(false);
+      const res = await fetch(url, {
+        method: 'POST',
+        headers: hostCsrfToken ? { 'X-Host-Csrf': hostCsrfToken } : {},
+      });
+      if (res.status === 403) {
+        await refreshInfo(false);
+        await fetch(url, {
+          method: 'POST',
+          headers: hostCsrfToken ? { 'X-Host-Csrf': hostCsrfToken } : {},
+        });
+      }
     } catch {}
     finally {
       await refreshInfo();
@@ -278,6 +291,7 @@ export function bootHostConsole(app: HTMLElement): void {
 
   const renderState = (info: HostInfo) => {
     latestInfo = info;
+    if (info.csrf_token) hostCsrfToken = info.csrf_token;
     if (!tabInitializedFromMode) {
       tabInitializedFromMode = true;
       if (info.mode === 'internet') activeTab = 'internet';
@@ -718,7 +732,11 @@ export function bootHostConsole(app: HTMLElement): void {
     netCtrlMsg.textContent = busyLabel;
 
     try {
-      const res = await fetch(endpoint, { method: 'POST' });
+      if (!hostCsrfToken) await refreshInfo(false);
+      const res = await fetch(endpoint, {
+        method: 'POST',
+        headers: hostCsrfToken ? { 'X-Host-Csrf': hostCsrfToken } : {},
+      });
       const data = (await res.json()) as {
         ok?: boolean;
         message?: string;

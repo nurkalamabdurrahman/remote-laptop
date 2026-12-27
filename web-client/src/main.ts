@@ -21,7 +21,7 @@ import { RtcRemoteClient, type SmoothMode } from './rtcClient';
 import { TouchpadController } from './touchpad';
 import { WebGLVideoRenderer, type SharpnessMode } from './webglRenderer';
 
-const APP_VERSION = '1.8.3';
+const APP_VERSION = '1.8.4';
 const TOKEN_KEY = 'remote_laptop_rust_token_v1';
 const DEVICE_ID_KEY = 'remote_laptop_device_id_v1';
 const THEME_KEY = 'remote_laptop_theme_v1';
@@ -124,15 +124,6 @@ function getOrCreateDeviceId(): string {
   return id;
 }
 
-function readCookieAuth(): string {
-  try {
-    const m = document.cookie.match(/(?:^|;\s*)rl_auth=([^;]+)/);
-    return m ? decodeURIComponent(m[1]).trim() : '';
-  } catch {
-    return '';
-  }
-}
-
 function readInitialSecret(): string {
   const params = new URLSearchParams(window.location.search);
   const urlSecret = (params.get('pin') || params.get('token') || '').trim();
@@ -141,7 +132,7 @@ function readInitialSecret(): string {
     const stored = localStorage.getItem(TOKEN_KEY) || '';
     if (stored) return stored;
   } catch {}
-  return readCookieAuth();
+  return '';
 }
 
 function saveSecret(secret: string): void {
@@ -151,10 +142,20 @@ function saveSecret(secret: string): void {
   } catch {}
 }
 
-function clearCookieAuth(): void {
+function resetDeviceId(): void {
+  try {
+    localStorage.removeItem(DEVICE_ID_KEY);
+  } catch {}
+}
+
+function clearCookieAuth(): Promise<void> {
   try {
     document.cookie = 'rl_auth=; Path=/; Max-Age=0; SameSite=Lax';
   } catch {}
+  return fetch('/api/logout', { method: 'POST', keepalive: true }).then(
+    () => undefined,
+    () => undefined
+  );
 }
 
 function applySavedTheme(defaultTheme: 'light' | 'dark' = 'light'): 'light' | 'dark' {
@@ -239,7 +240,7 @@ function renderTokenGate(errorText = ''): void {
 
 function bootRemote(secret: string): void {
   let activeSecret = secret;
-  const deviceId = getOrCreateDeviceId();
+  let deviceId = getOrCreateDeviceId();
   let triedStoredFallback = false;
   let theme = applySavedTheme('light');
   let layout: LayoutMode = 'split';
@@ -443,7 +444,7 @@ function bootRemote(secret: string): void {
               </button>
               <button class="btn choice-card" data-quality="hd" type="button">
                 <span class="choice-title">HD</span>
-                <span class="choice-sub">Jernih 60fps</span>
+                <span class="choice-sub">Jernih 35fps</span>
               </button>
             </div>
           </div>
@@ -1811,8 +1812,8 @@ function bootRemote(secret: string): void {
     }
     cleanup();
     saveSecret('');
-    clearCookieAuth();
-    renderTokenGate();
+    resetDeviceId();
+    void clearCookieAuth().then(() => renderTokenGate());
   });
 
   const connect = async () => {
@@ -1859,9 +1860,15 @@ function bootRemote(secret: string): void {
           try {
             fallback = localStorage.getItem(TOKEN_KEY) || '';
           } catch {}
-          if (!fallback || fallback === activeSecret) fallback = readCookieAuth();
           if (fallback && fallback !== activeSecret) {
             activeSecret = fallback;
+            isConnecting = false;
+            void connect();
+            return;
+          }
+          if (activeSecret !== '') {
+            // Try one cookie-only probe (HttpOnly rl_auth) if an old URL PIN failed.
+            activeSecret = '';
             isConnecting = false;
             void connect();
             return;
@@ -1870,7 +1877,7 @@ function bootRemote(secret: string): void {
         isConnecting = false;
         cleanup();
         saveSecret('');
-        clearCookieAuth();
+        await clearCookieAuth();
         renderTokenGate('PIN salah — cek 6-digit PIN yang tampil di laptop.');
         return;
       }
@@ -1889,8 +1896,14 @@ function bootRemote(secret: string): void {
       }
       if (res.status === 202) {
         try {
-          const data = (await res.json()) as { req_id?: string };
+          const data = (await res.json()) as { req_id?: string; device_id?: string };
           if (data.req_id) reqId = data.req_id;
+          if (data.device_id && /^[a-zA-Z0-9_-]{8,64}$/.test(data.device_id)) {
+            deviceId = data.device_id;
+            try {
+              localStorage.setItem(DEVICE_ID_KEY, data.device_id);
+            } catch {}
+          }
         } catch {}
         setStatus('conn', 'Menunggu');
         screenBadge.style.display = 'block';
@@ -1902,6 +1915,7 @@ function bootRemote(secret: string): void {
         try {
           const data = (await res.json()) as { token?: string; device_id?: string };
           if (data.device_id && /^[a-zA-Z0-9_-]{8,64}$/.test(data.device_id)) {
+            deviceId = data.device_id;
             try {
               localStorage.setItem(DEVICE_ID_KEY, data.device_id);
             } catch {}
@@ -2344,6 +2358,27 @@ if (window.location.pathname.startsWith('/host')) {
   if (initialSecret) {
     bootRemote(initialSecret);
   } else {
-    renderTokenGate();
+    // Probe existing HttpOnly rl_auth cookie when localStorage is empty
+    const probeUrl = `/api/check?device=${encodeURIComponent(detectDeviceLabel())}&device_id=${encodeURIComponent(getOrCreateDeviceId())}`;
+    void fetch(probeUrl)
+      .then(async (res) => {
+        if (res.ok) {
+          try {
+            const data = (await res.json()) as { token?: string; device_id?: string };
+            if (data.device_id && /^[a-zA-Z0-9_-]{8,64}$/.test(data.device_id)) {
+              try {
+                localStorage.setItem(DEVICE_ID_KEY, data.device_id);
+              } catch {}
+            }
+            if (data.token) {
+              saveSecret(data.token);
+              bootRemote(data.token);
+              return;
+            }
+          } catch {}
+        }
+        renderTokenGate();
+      })
+      .catch(() => renderTokenGate());
   }
 }

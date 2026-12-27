@@ -497,6 +497,7 @@ pub async fn start_rtc_session(
                     self.state.audio_controls.ultra_eco.store(false, Ordering::Relaxed);
                     self.state.audio_controls.enabled.store(false, Ordering::SeqCst);
                     restore_laptop_mute_if_needed(&self.state.audio_controls);
+                    input::release_stuck_inputs();
                     self.state.session_active.store(false, Ordering::SeqCst);
                     if let Ok(mut g) = self.state.connected_client.write() {
                         *g = None;

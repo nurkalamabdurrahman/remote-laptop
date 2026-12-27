@@ -118,6 +118,7 @@ fn try_tailscale_cert(dns_name: &str) -> Option<(String, String)> {
 }
 
 fn ensure_self_signed_cert(
+    usb_ips: &[Ipv4Addr],
     lan_ips: &[Ipv4Addr],
     ts_ips: &[Ipv4Addr],
     ipv6_ips: &[Ipv6Addr],
@@ -129,8 +130,9 @@ fn ensure_self_signed_cert(
     let ips_path = certs_dir.join("local.ips");
     let cert_s = cert_path.to_string_lossy().into_owned();
     let key_s = key_path.to_string_lossy().into_owned();
-    let mut all_ips: Vec<String> = lan_ips
+    let mut all_ips: Vec<String> = usb_ips
         .iter()
+        .chain(lan_ips.iter())
         .chain(ts_ips.iter())
         .map(|ip| ip.to_string())
         .chain(ipv6_ips.iter().map(|ip6| ip6.to_string()))
@@ -151,7 +153,7 @@ fn ensure_self_signed_cert(
         SanType::DnsName("localhost".try_into().map_err(|e| format!("SAN: {e}"))?),
         SanType::IpAddress(IpAddr::V4(Ipv4Addr::LOCALHOST)),
     ];
-    for ip in lan_ips.iter().chain(ts_ips.iter()) {
+    for ip in usb_ips.iter().chain(lan_ips.iter()).chain(ts_ips.iter()) {
         params.subject_alt_names.push(SanType::IpAddress(IpAddr::V4(*ip)));
     }
     for ip6 in ipv6_ips.iter().take(4) {
@@ -173,6 +175,7 @@ pub fn init_auto_tls(
     http_port: u16,
     explicit_cert: Option<&str>,
     explicit_key: Option<&str>,
+    usb_ips: &[Ipv4Addr],
     lan_ips: &[Ipv4Addr],
     ts_ips: &[Ipv4Addr],
     ipv6_ips: &[Ipv6Addr],
@@ -208,7 +211,7 @@ pub fn init_auto_tls(
         }
     }
 
-    match ensure_self_signed_cert(lan_ips, ts_ips, ipv6_ips) {
+    match ensure_self_signed_cert(usb_ips, lan_ips, ts_ips, ipv6_ips) {
         Ok((c, k)) => match load_tls_acceptor_from_files(&c, &k) {
             Ok(acceptor) => Some(AutoTlsInfo {
                 acceptor,

@@ -11,11 +11,11 @@ use windows::Win32::System::Power::{
 };
 use windows::Win32::System::Shutdown::LockWorkStation;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYBD_EVENT_FLAGS,
-    KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, MOUSEINPUT, MOUSE_EVENT_FLAGS,
-    MOUSEEVENTF_HWHEEL, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN,
-    MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP,
-    MOUSEEVENTF_WHEEL, VIRTUAL_KEY,
+    GetAsyncKeyState, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT,
+    KEYBD_EVENT_FLAGS, KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, MOUSEINPUT,
+    MOUSE_EVENT_FLAGS, MOUSEEVENTF_HWHEEL, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP,
+    MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN,
+    MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_WHEEL, VIRTUAL_KEY,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     GetCursorPos, GetSystemMetrics, SetCursorPos, SetProcessDPIAware, SM_CXSCREEN, SM_CYSCREEN,
@@ -297,5 +297,37 @@ pub fn nudge_display_wake() {
     let inputs = [mouse_input(0, 0, 0, MOUSEEVENTF_MOVE)];
     unsafe {
         SendInput(&inputs, size_of::<INPUT>() as i32);
+    }
+}
+
+pub fn release_stuck_inputs() {
+    let mut inputs = Vec::with_capacity(7);
+    let is_down = |vk: i32| unsafe { (GetAsyncKeyState(vk) as u16) & 0x8000 != 0 };
+
+    if is_down(0x11) {
+        inputs.push(key_input(0x11, 0, KEYEVENTF_KEYUP)); // VK_CONTROL
+    }
+    if is_down(0x12) {
+        inputs.push(key_input(0x12, 0, KEYEVENTF_KEYUP)); // VK_MENU (Alt)
+    }
+    if is_down(0x10) {
+        inputs.push(key_input(0x10, 0, KEYEVENTF_KEYUP)); // VK_SHIFT
+    }
+    if is_down(0x5B) {
+        inputs.push(key_input(0x5B, 0, KEYEVENTF_EXTENDEDKEY | KEYEVENTF_KEYUP)); // VK_LWIN
+    }
+    if is_down(0x5C) {
+        inputs.push(key_input(0x5C, 0, KEYEVENTF_EXTENDEDKEY | KEYEVENTF_KEYUP)); // VK_RWIN
+    }
+    if is_down(0x01) {
+        inputs.push(mouse_input(0, 0, 0, MOUSEEVENTF_LEFTUP)); // VK_LBUTTON
+    }
+    if is_down(0x02) {
+        inputs.push(mouse_input(0, 0, 0, MOUSEEVENTF_RIGHTUP)); // VK_RBUTTON
+    }
+    if !inputs.is_empty() {
+        unsafe {
+            SendInput(&inputs, size_of::<INPUT>() as i32);
+        }
     }
 }
