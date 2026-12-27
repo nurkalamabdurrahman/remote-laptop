@@ -614,38 +614,38 @@ impl MfH264Encoder {
                 if api
                     .SetValue(
                         &CODECAPI_AV_ENC_COMMON_RATE_CONTROL_MODE,
-                        &VARIANT::from(eAVEncCommonRateControlMode_CBR.0 as u32),
+                        &VARIANT::from(eAVEncCommonRateControlMode_PeakConstrainedVBR.0 as u32),
                     )
                     .is_err()
                 {
                     let _ = api.SetValue(
                         &CODECAPI_AV_ENC_COMMON_RATE_CONTROL_MODE,
-                        &VARIANT::from(eAVEncCommonRateControlMode_PeakConstrainedVBR.0 as u32),
+                        &VARIANT::from(eAVEncCommonRateControlMode_CBR.0 as u32),
                     );
                 }
-                let _ = api.SetValue(&CODECAPI_AV_ENC_MPV_GOP_SIZE, &VARIANT::from(fps * 10));
-                let max_bitrate = ((bitrate as u64 * 115) / 100).clamp(350_000, 14_000_000) as u32;
-                let vbv_bytes = (bitrate / 32).clamp(20_000, 180_000);
+                let _ = api.SetValue(&CODECAPI_AV_ENC_MPV_GOP_SIZE, &VARIANT::from(fps * 4));
+                let max_bitrate = ((bitrate as u64 * 125) / 100).clamp(350_000, 14_000_000) as u32;
+                let vbv_bytes = (bitrate / 16).clamp(32_000, 512_000);
                 let _ = api.SetValue(&CODECAPI_AVEncCommonMaxBitRate, &VARIANT::from(max_bitrate));
                 let _ = api.SetValue(&CODECAPI_AVEncCommonBufferSize, &VARIANT::from(vbv_bytes));
                 let _ = api.SetValue(&CODECAPI_AVEncVideoMaxNumRefFrame, &VARIANT::from(1u32));
-                let _ = api.SetValue(&CODECAPI_AVEncH264CABACEnable, &VARIANT::from(false));
+                let _ = api.SetValue(&CODECAPI_AVEncH264CABACEnable, &VARIANT::from(true));
             }
 
-            let base_type =
-                build_h264_output_type(width, height, fps, bitrate, E_AVENC_H264_PROFILE_BASE)?;
-            let profile_name = if transform.SetOutputType(0, &base_type, 0).is_ok() {
-                "Baseline"
+            let main_type =
+                build_h264_output_type(width, height, fps, bitrate, E_AVENC_H264_PROFILE_MAIN)?;
+            let profile_name = if transform.SetOutputType(0, &main_type, 0).is_ok() {
+                "Main"
             } else {
                 if let Some(api) = codec_api.as_ref() {
-                    let _ = api.SetValue(&CODECAPI_AVEncH264CABACEnable, &VARIANT::from(true));
+                    let _ = api.SetValue(&CODECAPI_AVEncH264CABACEnable, &VARIANT::from(false));
                 }
-                let main_type =
-                    build_h264_output_type(width, height, fps, bitrate, E_AVENC_H264_PROFILE_MAIN)?;
+                let base_type =
+                    build_h264_output_type(width, height, fps, bitrate, E_AVENC_H264_PROFILE_BASE)?;
                 transform
-                    .SetOutputType(0, &main_type, 0)
+                    .SetOutputType(0, &base_type, 0)
                     .map_err(|e| format!("SetOutputType(H264) failed: {e}"))?;
-                "Main"
+                "Baseline"
             };
 
             let in_type = build_nv12_input_type(width, height, fps)?;
@@ -724,8 +724,8 @@ impl MfH264Encoder {
         };
         if ok {
             self.bitrate = clamped;
-            let max_bitrate = ((clamped as u64 * 115) / 100).clamp(350_000, 14_000_000) as u32;
-            let vbv_bytes = (clamped / 32).clamp(20_000, 180_000);
+            let max_bitrate = ((clamped as u64 * 125) / 100).clamp(350_000, 14_000_000) as u32;
+            let vbv_bytes = (clamped / 16).clamp(32_000, 512_000);
             unsafe {
                 let _ = api.SetValue(&CODECAPI_AVEncCommonMaxBitRate, &VARIANT::from(max_bitrate));
                 let _ = api.SetValue(&CODECAPI_AVEncCommonBufferSize, &VARIANT::from(vbv_bytes));

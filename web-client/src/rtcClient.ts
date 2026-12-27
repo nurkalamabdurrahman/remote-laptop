@@ -299,12 +299,12 @@ export class RtcRemoteClient {
         const h264 = caps.codecs.filter((c) => c.mimeType.toLowerCase() === 'video/h264');
         const others = caps.codecs.filter((c) => c.mimeType.toLowerCase() !== 'video/h264');
         if (h264.length > 0) {
-          // Prefer Constrained Baseline (0-frame DPB reorder on MediaTek/Android) over Main/High
+          // Prefer Main/High/Constrained-Baseline packetization-mode=1
           h264.sort((a, b) => {
             const sa = a.sdpFmtpLine || '';
             const sb = b.sdpFmtpLine || '';
             const score = (s: string) =>
-              (s.includes('42e0') ? 4 : s.includes('4d') ? 3 : s.includes('64') ? 2 : 1) +
+              (s.includes('4d') ? 4 : s.includes('64') ? 3 : s.includes('42e0') ? 2 : 1) +
               (s.includes('packetization-mode=1') ? 10 : 0);
             return score(sb) - score(sa);
           });

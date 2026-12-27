@@ -198,7 +198,7 @@ fn bind_rtc_udp_sockets(preferred_port: u16, ips: &[IpAddr]) -> Result<Vec<Arc<U
 
 pub(crate) fn should_accept_pli(last_pli_at: Option<Instant>, now: Instant) -> bool {
     last_pli_at
-        .map(|t| now.duration_since(t) >= Duration::from_millis(500))
+        .map(|t| now.duration_since(t) >= Duration::from_millis(150))
         .unwrap_or(true)
 }
 
@@ -221,9 +221,9 @@ fn pick_h264_pt(rtc: &mut Rtc, mid: Mid) -> Option<Pt> {
             .map(|id| (id >> 16) as u8)
             .unwrap_or(0x42);
         let score = match profile {
-            0x42 => 4, // Constrained Baseline (0-frame DPB reorder on MediaTek/Android)
-            0x4d => 3, // Main (CABAC)
-            0x64 => 2, // High
+            0x4d => 4, // Main (CABAC)
+            0x64 => 3, // High
+            0x42 => 2, // Baseline
             _ => 1,
         };
         if best.map(|(s, _)| score > s).unwrap_or(true) {
@@ -268,12 +268,10 @@ fn drain_rtc_outputs(
     cursor_to_send: &mut Option<[u8; 5]>,
     dg_ctrl: &mut DelayGradientController,
     last_pli_at: &mut Option<Instant>,
-    is_wan: bool,
     state: &AppState,
 ) -> Instant {
     const MAX_IMMEDIATE_STEPS: u32 = 48;
     let mut immediate_steps = 0u32;
-    let mut tx_burst = 0u32;
     loop {
         match rtc.poll_output() {
             Ok(Output::Timeout(t)) => {
@@ -299,10 +297,6 @@ fn drain_rtc_outputs(
                 state
                     .bytes_sent
                     .fetch_add(tx.contents.len() as u64, Ordering::Relaxed);
-                tx_burst = tx_burst.wrapping_add(1);
-                if !is_wan && tx_burst % 12 == 0 {
-                    std::thread::yield_now();
-                }
             }
             Ok(Output::Event(ev)) => match ev {
                 Event::Connected => {
@@ -600,7 +594,6 @@ pub async fn start_rtc_session(
             &mut pending_cursor,
             &mut dg_ctrl,
             &mut last_pli_at,
-            is_wan,
             &state_task,
         );
 
@@ -754,7 +747,6 @@ pub async fn start_rtc_session(
                         &mut pending_cursor,
                         &mut dg_ctrl,
                         &mut last_pli_at,
-                        is_wan,
                         &state_task,
                     );
                 }
@@ -784,7 +776,6 @@ pub async fn start_rtc_session(
                             &mut pending_cursor,
                             &mut dg_ctrl,
                             &mut last_pli_at,
-                            is_wan,
                             &state_task,
                         );
                     }
@@ -817,7 +808,6 @@ pub async fn start_rtc_session(
                             &mut pending_cursor,
                             &mut dg_ctrl,
                             &mut last_pli_at,
-                            is_wan,
                             &state_task,
                         );
                     }
@@ -843,7 +833,6 @@ pub async fn start_rtc_session(
                     &mut pending_cursor,
                     &mut dg_ctrl,
                     &mut last_pli_at,
-                    is_wan,
                     &state_task,
                 );
                 if closed {
@@ -895,7 +884,6 @@ pub async fn start_rtc_session(
                                 &mut pending_cursor,
                                 &mut dg_ctrl,
                                 &mut last_pli_at,
-                                is_wan,
                                 &state_task,
                             );
                         }
@@ -932,7 +920,6 @@ pub async fn start_rtc_session(
                                     &mut pending_cursor,
                                     &mut dg_ctrl,
                                     &mut last_pli_at,
-                                    is_wan,
                                     &state_task,
                                 );
                             }
@@ -959,7 +946,6 @@ pub async fn start_rtc_session(
                         &mut pending_cursor,
                         &mut dg_ctrl,
                         &mut last_pli_at,
-                        is_wan,
                         &state_task,
                     );
                 }
@@ -1009,7 +995,6 @@ pub async fn start_rtc_session(
                                                     &mut pending_cursor,
                                                     &mut dg_ctrl,
                                                     &mut last_pli_at,
-                                                    is_wan,
                                                     &state_task,
                                                 );
                                             }
@@ -1054,7 +1039,6 @@ pub async fn start_rtc_session(
                                             &mut pending_cursor,
                                             &mut dg_ctrl,
                                             &mut last_pli_at,
-                                            is_wan,
                                             &state_task,
                                         );
                                     }
@@ -1096,7 +1080,6 @@ pub async fn start_rtc_session(
                                     &mut pending_cursor,
                                     &mut dg_ctrl,
                                     &mut last_pli_at,
-                                    is_wan,
                                     &state_task,
                                 );
                             }
@@ -1139,7 +1122,6 @@ pub async fn start_rtc_session(
                             &mut pending_cursor,
                             &mut dg_ctrl,
                             &mut last_pli_at,
-                            is_wan,
                             &state_task,
                         );
                     }
@@ -1763,8 +1745,8 @@ mod tests {
     fn test_pli_cooldown_blocks_bursts() {
         let t0 = Instant::now();
         assert!(should_accept_pli(None, t0));
-        assert!(!should_accept_pli(Some(t0), t0 + Duration::from_millis(150)));
-        assert!(!should_accept_pli(Some(t0), t0 + Duration::from_millis(499)));
-        assert!(should_accept_pli(Some(t0), t0 + Duration::from_millis(550)));
+        assert!(!should_accept_pli(Some(t0), t0 + Duration::from_millis(50)));
+        assert!(!should_accept_pli(Some(t0), t0 + Duration::from_millis(149)));
+        assert!(should_accept_pli(Some(t0), t0 + Duration::from_millis(180)));
     }
 }

@@ -14,7 +14,6 @@ import {
   encodeRttPing,
   encodeSetCodec,
   encodeStreamConfig,
-  encodeViewportHint,
   encodeVkKey,
 } from './protocol';
 import { ScreenRenderer } from './renderer';
@@ -22,7 +21,7 @@ import { RtcRemoteClient, type SmoothMode } from './rtcClient';
 import { TouchpadController } from './touchpad';
 import { WebGLVideoRenderer, type SharpnessMode } from './webglRenderer';
 
-const APP_VERSION = '1.8.0';
+const APP_VERSION = '1.8.1';
 const TOKEN_KEY = 'remote_laptop_rust_token_v1';
 const DEVICE_ID_KEY = 'remote_laptop_device_id_v1';
 const THEME_KEY = 'remote_laptop_theme_v1';
@@ -800,26 +799,6 @@ function bootRemote(secret: string): void {
     }
   };
 
-  let lastSentVpW = -1;
-  let lastSentVpH = -1;
-  let vpTimer: number | null = null;
-  let currentZoom = 1;
-
-  const sendViewportHint = (force = false) => {
-    if (isVideoPaused()) return;
-    let targetW = 0;
-    const targetH = 0;
-    if (!isFullscreenOrLandscape() && qualityMode !== 'hd' && currentZoom <= 1.05) {
-      const dpr = Math.min(window.devicePixelRatio || 1, 2);
-      const rawW = Math.round((screenPane.clientWidth || window.innerWidth) * dpr * 1.15);
-      targetW = Math.min(1280, Math.max(640, Math.ceil(rawW / 64) * 64));
-    }
-    if (!force && targetW === lastSentVpW && targetH === lastSentVpH) return;
-    lastSentVpW = targetW;
-    lastSentVpH = targetH;
-    sendControlBinary(encodeViewportHint(targetW, targetH));
-  };
-
   const syncStreamState = () => {
     const preset = PRESETS[qualityMode];
     renderer.setMaxBackingWidth(preset.maxBackingW);
@@ -837,7 +816,6 @@ function bootRemote(secret: string): void {
       }
     }
     sendControlBinary(encodeStreamConfig(preset.quality, targetFps));
-    sendViewportHint();
     updateTelemetryText();
   };
 
@@ -857,7 +835,6 @@ function bootRemote(secret: string): void {
       updateTelemetryText();
     },
     (zoom) => {
-      currentZoom = zoom;
       if (zoom > 1.01) {
         btnZoomReset.textContent = `Reset Zoom ${zoom.toFixed(1)}×`;
         btnZoomReset.classList.add('visible');
@@ -866,11 +843,6 @@ function bootRemote(secret: string): void {
       }
       fabZoom.textContent = zoom > 1.05 ? `Zoom ${zoom.toFixed(1)}×` : 'Zoom 1×';
       fabZoom.classList.toggle('btn-active', zoom > 1.05);
-      if (vpTimer !== null) clearTimeout(vpTimer);
-      vpTimer = window.setTimeout(() => {
-        vpTimer = null;
-        sendViewportHint();
-      }, 250);
     }
   );
   renderer.setVideoElement(videoEl);
@@ -1596,12 +1568,10 @@ function bootRemote(secret: string): void {
       } catch {}
     }
     applyTouchMode();
-    sendViewportHint();
   };
   const onLandscapeChange = () => {
     if (!isFullscreenOrLandscape()) fsModeOverride = null;
     applyTouchMode();
-    sendViewportHint();
   };
   document.addEventListener('fullscreenchange', onFullscreenChange);
   landscapeMq?.addEventListener('change', onLandscapeChange);
@@ -1803,10 +1773,6 @@ function bootRemote(secret: string): void {
     if (rippleTimer !== null) {
       clearTimeout(rippleTimer);
       rippleTimer = null;
-    }
-    if (vpTimer !== null) {
-      clearTimeout(vpTimer);
-      vpTimer = null;
     }
     closeAudioSocket();
     document.removeEventListener('visibilitychange', onVisibilityChange);
@@ -2256,10 +2222,7 @@ function bootRemote(secret: string): void {
         if (desktopW > 0 && desktopH > 0) {
           renderer.setDesktopDims(desktopW, desktopH);
         }
-        lastSentVpW = -1;
-        lastSentVpH = -1;
         syncStreamState();
-        sendViewportHint(true);
         syncRtcStatsActive();
         if (audioEnabled) {
           if (rtc.hasAudioTrack()) {
